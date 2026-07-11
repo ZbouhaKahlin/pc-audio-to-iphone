@@ -7,11 +7,28 @@ echo   AirPods WiFi Audio Bridge
 echo ============================================
 echo.
 
+rem Resolve a Python launcher for first-run venv creation. Prefer 3.12: the
+rem pinned wheels (av, PyAudioWPatch) only ship for 3.12, so a machine whose
+rem default "python" is newer (3.13/3.14) would fail to install. Order:
+rem   py -3.12  ->  python (whatever is on PATH)  ->  py -3
+set "PYEXE="
+py -3.12 --version >nul 2>&1 && set "PYEXE=py -3.12"
+if not defined PYEXE ( python --version >nul 2>&1 && set "PYEXE=python" )
+if not defined PYEXE ( py -3 --version >nul 2>&1 && set "PYEXE=py -3" )
+
 rem First run: create the virtual environment and install dependencies.
 if not exist ".venv\Scripts\python.exe" (
-    echo First run detected - setting up Python environment...
+    if not defined PYEXE (
+        echo.
+        echo ERROR: no Python found on PATH. Install Python 3.12 from python.org
+        echo and tick "Add python.exe to PATH", then run this again.
+        echo.
+        pause
+        exit /b 1
+    )
+    echo First run detected - setting up Python environment with %PYEXE% ...
     echo.
-    python -m venv .venv
+    %PYEXE% -m venv .venv
     if errorlevel 1 (
         echo.
         echo ERROR: could not create the virtual environment.
@@ -34,18 +51,13 @@ if not exist ".venv\Scripts\python.exe" (
     echo.
 )
 
-echo Starting server... open the printed URL in Safari on your iPhone, then use
-echo the Listen / Mic toggle on the page (Listen = PC audio to your AirPods,
-echo Mic = your phone's microphone into the PC).
+echo Starting server... open the printed URL in Safari on your iPhone, then tap
+echo Start to play this PC's audio through your AirPods.
 echo.
 echo The URL is https:// - Safari will warn the certificate is not trusted the
 echo first time. That is expected (it is your own PC, self-signed). Tap
-echo "Show Details" then "visit this website" to continue. Microphone mode does
-echo not work without this - browsers only allow the mic on a secure page.
-echo.
-echo To make the phone a real system microphone (for Discord/OBS/games), install
-echo VB-CABLE and start with:  start.cmd --mic-device ^<CABLE Input index^>
-echo (run:  .venv\Scripts\python.exe server.py --list-devices  to find it)
+echo "Show Details" then "visit this website" to continue. Accepting it lets the
+echo page keep your iPhone's screen awake during playback.
 echo.
 echo Press Ctrl+C in this window to stop.
 echo.

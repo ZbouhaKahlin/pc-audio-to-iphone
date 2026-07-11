@@ -3,7 +3,10 @@
 __pycache__/
 *.pyc
 
-# Auto-generated self-signed cert for mic mode (HTTPS)
+# Runtime log (server stdout redirect from start.cmd / manual runs)
+*.log
+
+# Auto-generated self-signed cert (HTTPS; gives the page the secure context the screen wake-lock needs)
 .mic-cert.pem
 .mic-key.pem
 

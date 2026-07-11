@@ -44,23 +44,22 @@ python -m venv .venv
 .\.venv\Scripts\python server.py
 ```
 
-The console prints one URL for both modes, e.g.:
+The console prints the URL, e.g.:
 
 ```
-  Open in Safari on your iPhone (Listen / Mic toggle on the page):
+  Open in Safari on your iPhone, then tap Start:
       https://192.168.1.42:8080
 ```
 
 If several URLs are listed (VPN / WSL / multiple adapters), use the one on the
-same WiFi as the phone. Open it, tap **START** — done. The page has a
-**Listen / Mic** toggle (Listen = PC audio → your AirPods; Mic = your phone's
-microphone → the PC, see
-*[Use your phone as a PC microphone](#use-your-phone-as-a-pc-microphone)*).
+same WiFi as the phone. Open it, tap **START** — done. It plays this PC's audio
+through whatever your phone is connected to (AirPods, wired earbuds, etc.).
 
 > **It's `https://` and Safari warns "not private" — that's expected.** The
 > address is HTTPS with a self-signed certificate the server makes on first run
-> (browsers only allow microphone access on a secure page). Tap **Show Details
-> → visit this website** the first time. It's your own PC on your own LAN.
+> (the secure context lets the page keep your screen awake during playback). Tap
+> **Show Details → visit this website** the first time. It's your own PC on your
+> own LAN.
 
 > **Windows Firewall:** the first run pops a firewall prompt for Python.
 > You **must click Allow** (at least for *Private networks*) or the phone will
@@ -88,36 +87,6 @@ affects the stream too — muting the PC mutes the phone). If you don't want the
 speakers audible, set Windows' default output to a device with nothing
 attached (e.g. an unused monitor's HDMI audio) and capture that.
 
-## Use your phone as a PC microphone
-
-The bridge also runs **backwards**: your iPhone's own microphone (not the
-AirPods mic — the phone's) becomes an audio input on the PC. Handy when your PC
-has no mic, or you just want to talk from across the room.
-
-Open the same URL from the banner, switch the toggle to **Mic**, and tap
-**START**. (If you haven't accepted the certificate warning yet, do that first —
-see the note in [Run](#run) above; the mic won't work until you do.)
-
-By default the phone's mic just plays out of your **PC speakers** (a wireless
-monitor). To make it a **real microphone** that Discord, OBS, Zoom, games, etc.
-can select:
-
-1. Install a virtual audio cable — the free
-   [VB-CABLE](https://vb-audio.com/Cable/) is the usual choice. It adds a
-   "CABLE Input" playback device and a matching "CABLE Output" recording device.
-2. Point the bridge at it:
-   ```powershell
-   .\.venv\Scripts\python server.py --list-devices
-   # Output devices for --mic-device (...):
-   #   [  1] Speakers (Realtek(R) Audio)   <- current default output
-   #   [ 30] CABLE Input (VB-Audio Virtual Cable)
-
-   .\.venv\Scripts\python server.py --mic-device 30
-   ```
-3. In the app you want to speak into, pick **CABLE Output** as the microphone.
-
-Now your phone is that app's microphone, over WiFi.
-
 ## Latency notes
 
 - End-to-end delay is typically ~150–350 ms: WebRTC itself is fast (≈30–80 ms),
@@ -131,8 +100,9 @@ Now your phone is that app's microphone, over WiFi.
     of it; see the docstring in `server.py` for the full story
   - server: 1 ms Windows timers + high process/capture-thread priority, so a
     game loading the CPU can't jitter the audio pipeline
-  - client: `playoutDelayHint` / `jitterBufferTarget` asked for the browser's
-    minimum in `index.html`
+  - client: the page asks for the browser's minimum jitter buffer via
+    `playoutDelayHint` / `jitterBufferTarget` (honored by Chrome/Firefox; Safari
+    implements neither, so on iPhone the buffer is whatever WebKit picks)
 - The page shows a live `buffer N ms` readout — that's the browser's own
   jitter buffer, the browser-side share of whatever delay you perceive.
 - Keep the page **in the foreground with the screen on** — phones suspend
@@ -160,10 +130,6 @@ lossless, but you will struggle to hear the difference over Bluetooth.
 **Sound stopped when the phone locked?** Expected — phones suspend background
 tabs. Unlock and tap START again; keep the screen on while listening.
 
-**Can I use the phone as a mic instead?** Yes — see *[Use your phone as a PC
-microphone](#use-your-phone-as-a-pc-microphone)*. Same page, same URL, just flip
-the Listen/Mic toggle.
-
 **Alternatives?** AudioRelay (freemium, needs an app on the phone), a USB
 Bluetooth dongle (~$10, pairs AirPods directly but Windows Bluetooth audio can
 be finicky), AirPlay-based tools (typically 1–2 s of delay, wrong direction
@@ -179,9 +145,7 @@ listening device.
 | Connects but silent | Is the PC actually playing audio? Is the PC volume up (loopback is post-volume)? |
 | Sound stopped after switching default output device | Restart `server.py` — it binds the device at startup. |
 | Choppy audio | Weak WiFi. Move closer to the router; prefer 5 GHz over 2.4 GHz. |
-| Safari warns the page isn't private | Expected — the URL is HTTPS with a self-signed cert. Tap *Show Details → visit this website*. It's your own PC on your LAN, and mic mode needs the secure page. |
-| Mic toggle says "needs the https:// address" | The server fell back to plain HTTP because it couldn't create a certificate (rare — usually `cryptography` missing). Reinstall requirements; the banner will then show an `https://` URL. |
-| Phone mic connects but nothing hears it | It plays into `--mic-device` (default: PC speakers). For apps to use it, install VB-CABLE, run with `--mic-device <CABLE Input>`, and select **CABLE Output** as the mic in the app. |
+| Safari warns the page isn't private | Expected — the URL is HTTPS with a self-signed cert. Tap *Show Details → visit this website*. It's your own PC on your LAN; the secure context is what lets the page keep your screen awake. |
 
 ## Development
 
