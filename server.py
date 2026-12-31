@@ -46,6 +46,7 @@ from aiortc.mediastreams import MediaStreamError
 from av import AudioFrame
 
 from wasapi_loopback import CHANNELS, FRAME_BYTES, RATE, LoopbackStream, describe_device, list_devices
+from windows_queue import set_queue
 
 ROOT = Path(__file__).parent
 DEFAULT_PORT = 8080
@@ -777,8 +778,8 @@ def main() -> None:
                         help="output device to capture, see --list-devices (default: follow the default output)")
     parser.add_argument("--list-devices", action="store_true", help="list output devices and exit")
     parser.add_argument("--normal-engine", action="store_true",
-                        help="keep Windows' audio engine at its usual 10 ms: adds a few ms of delay, "
-                             "for a PC whose own sound crackles while streaming")
+                        help="leave Windows' audio engine and its sound queue as they usually are: adds "
+                             "10 to 15 ms of delay, for a PC whose own sound crackles")
     parser.add_argument("--http", action="store_true",
                         help="serve plain HTTP instead of HTTPS (on a phone LAN URL this disables "
                              "AudioWorklet PCM and screen wake-lock, so playback uses WebRTC fallback)")
@@ -791,6 +792,7 @@ def main() -> None:
         return
 
     device_id, device_name = choose_device(args.device)
+    set_queue(device_id, short=not args.normal_engine)
     tune_windows_scheduling()
     app = web.Application()
     app["pcs"] = set()

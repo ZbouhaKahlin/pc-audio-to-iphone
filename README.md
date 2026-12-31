@@ -98,7 +98,7 @@ attached (e.g. an unused monitor's HDMI audio).
 
 | Step | Delay | Can this app change it? |
 | --- | --- | --- |
-| The game or player queues its sound in Windows | often about 20 ms | No, each program decides this itself |
+| The game or player queues its sound in Windows | about 12 ms, 22 ms without this app | Yes, for programs that start playing after the server |
 | Windows hands over the sound | about 3 ms, or 10 ms if the sound driver allows no less | Yes, it asks Windows for its shortest packets |
 | WiFi, plus the buffer that hides its jitter | about 10 ms on good WiFi, up to 60 ms on bad WiFi | Yes, it adapts by itself |
 | Safari's own sound output | about 5 to 10 ms, **or hundreds of ms when stuck** | It detects this and repairs it |
@@ -106,6 +106,12 @@ attached (e.g. an unused monitor's HDMI audio).
 
 The page shows `PC to phone` (measured) and `phone to ears` (what iOS reports).
 
+- **Start the server before the game.** Windows makes every program queue its sound
+  for 22 ms. When the server starts, it shortens that to about 12 ms for programs
+  that open their sound from then on. That takes the PC's sound away for a fifth of
+  a second, so it only happens while nothing is playing; the console says when it
+  did not. It lasts until the PC restarts, and nothing is installed or left behind.
+  Games that use XAudio2 gain nothing here, most others about 8 to 11 ms.
 - **Stuck sound output.** Safari has an open bug
   ([WebKit 293296](https://bugs.webkit.org/show_bug.cgi?id=293296)): when its
   audio thread stalls once, all later sound stays late by that much, and pressing
@@ -159,7 +165,7 @@ listening device.
 | Page won't load on the phone | Same WiFi? Firewall allowed? Try the alternate URLs from the banner. Some routers isolate WiFi clients ("AP isolation") — disable it. |
 | Large delay | Look at the numbers on the page. A high `PC to phone` means WiFi trouble. If the page does not show it at all, you are on the slow fallback: open the `https://` URL. If the numbers look fine but the sound is clearly later, close Safari completely and open the page again. |
 | Connects but silent | Is the PC actually playing audio? Is the PC volume up (loopback is post-volume)? |
-| The PC's own sound crackles while streaming | Start the server with `--normal-engine`. It leaves Windows at its usual 10 ms packets, for a few ms more delay. |
+| The PC's own sound crackles | Stop all sound, then start the server with `--normal-engine`. It gives Windows its usual packets and sound queue back, for 10 to 15 ms more delay. Restarting the PC does the same until the next start of the server. |
 | Rough or choppy audio | Tap `Mode: lowest delay` to switch to `fewer gaps`. Move closer to the router; prefer 5 GHz over 2.4 GHz. |
 | Safari warns the page isn't private | Expected — the URL is HTTPS with a self-signed cert. Tap *Show Details → visit this website*. It's your own PC on your LAN; accepting it enables the secure context needed for preferred PCM and wake lock. |
 
@@ -169,6 +175,7 @@ listening device.
 python verify.py                         # the running server, all three transports
 python verify.py --transport datachannel # or pcm-ws, or webrtc
 node verify_player.mjs                   # the phone's player, on simulated WiFi
+python verify_queue.py                   # the shorter sound queue; changes nothing on the PC
 ```
 
 `verify.py` needs no phone. It checks packet framing, cadence, missing packets

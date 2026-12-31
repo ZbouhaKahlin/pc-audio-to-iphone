@@ -20,6 +20,8 @@ WASAPI loopback (ctypes) ───────────┼ fallback 1: /pcm W
   driven, always 48 kHz stereo s16, follows the default output, keeps the device
   awake with a silent stream (loopback delivers nothing while nothing plays).
   That stream also asks for the shortest engine period (`IAudioClient3`).
+- `windows_queue.py` — at start, halves the queue in which every program's sound
+  waits inside Windows, before loopback can hear it.
 - `server.py` — puts the capture into packets and serves everything:
   `POST /pcm-offer` (data channel), `GET /pcm` (WebSocket), `POST /offer`
   (WebRTC audio, `LoopbackAudioTrack`), static files. One process, ONE port
@@ -48,6 +50,8 @@ To verify changes without a phone:
   show about 50 packets/s, zero PTS gaps and matching clocks, in tone and silence.
 - `node verify_player.mjs` after any change to the worklet: the real file on
   simulated WiFi, with limits on delay, silence and clicks.
+- `python verify_queue.py` after any change to `windows_queue.py`. It reads the real
+  lists but replaces everything that writes or restarts a device.
 
 Playwright's WebKit for Windows has no Web Audio or WebRTC, so everything
 specific to Safari can only be confirmed on an iPhone.
@@ -78,6 +82,26 @@ touching any of it, and re-run the two-phase verification after.
 aiortc's Opus ptime is hard-coded to 20 ms (960 samples @ 48 kHz), so this path
 joins packets into 20 ms chunks. `timeBeginPeriod(1)` is required: Windows'
 default ~15.6 ms timer granularity exceeds the scheduler's grace window.
+
+### Windows' sound queue (`windows_queue.py`)
+
+- A program's queue is about two *standard periods* long. That period is not the
+  engine period (which our silent stream sets): at 10 ms the queue is 1056 frames,
+  whatever the engine does. It comes from a list stored per device, property
+  `{a2a3fff4-353f-407c-9d86-1f9dc7d5a606},2`, read when the device starts.
+- `IPolicyConfig::SetProcessingPeriod` is accepted and does nothing. The documented
+  `PKEY_AudioEngine_OEMPeriod` works only when the list is deleted, and then no app
+  can ask for the 2.7 ms engine period any more. Changing the list keeps both.
+- **5 ms, not less and not more.** Asked to in our hands, at 10 / 8 / 5.3 / 4 ms:
+  SDL 22.7 / 19.1 / 14.2 / 14.9, plain WASAPI 24.0 / 18.7 / 13.3 / 10.7, XAudio2
+  19.3 / 30.0 / 18.7 / 15.4. XAudio2 crackles at 2.7.
+- Always put the original list back right after the restart, so that nothing stays
+  on the PC. Restart only while nothing is audible: it takes everyone's sound away
+  for about 0.2 s, and some games never open theirs again.
+- Test changes on the real card with inaudible tones, not on a virtual cable: other
+  apps may be using it, and it has its own 150 ms of buffer.
+- Glitch tests need all variants playing at the same moment. This PC stalls now and
+  then, and one stall during one variant looks like a result.
 
 ### PCM path
 
