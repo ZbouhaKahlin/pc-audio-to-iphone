@@ -17,6 +17,7 @@ __pycache__/
 .mcp.json
 opencode.json
 AGENTS.md
+CLAUDE.local.md
 GEMINI.md
 
 # Agent team notes, not part of the app

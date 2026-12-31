@@ -34,6 +34,8 @@ WASAPI loopback (ctypes) ───────────┼ fallback 1: /pcm W
   by its microphone with an AirPod held against it. Needs a person and a phone.
 - `verify.py`, `verify_player.mjs` — the checks, see below. `wifi_trace.json` is
   what the second one replays: 12 s of real round trips to a phone on home WiFi.
+- `docs/` — the public website (GitHub Pages) and the pictures. Keep its answers and
+  numbers the same as in `README.md`.
 - `requirements.txt` — pinned; tested on Python 3.12 / Windows 10.
 
 ## Run / verify
@@ -189,27 +191,3 @@ default ~15.6 ms timer granularity exceeds the scheduler's grace window.
   when `audioSession.type` is `playback` (bug 261554, fixed in 2024), and that type does
   not mix: a game with a non-mixing audio session interrupts the page. Measure with
   `measure_ear.py`, page in front against game in front, before building an app for it.
-
-## Multi-agent coordination (Atelier)
-
-You are one of several AI agents working concurrently via the **atelier** MCP server.
-Tools: `whoami`, `file_claim`, `file_release`, `task_list`, `task_add`, `task_claim`, `task_update`, `worker_spawn`, `worker_send`, `worker_done`, `memory_set`, `memory_list`, `memory_backlinks`, `message_send`, `inbox`.
-
-**First, call `whoami` (with your name)** to get your role and roster:
-- **builder** → Implement features & write code. Default CLI: opencode. Call `worker_done` when finished.
-- **reviewer** → Review changes for bugs/quality against team spec. Default CLI: antigravity. Report via `worker_done` / `message_send`.
-- **coordinator** → Decompose goals (`task_add`), spawn workers (`worker_spawn`), supervise. Default CLI: codex. Do not edit code.
-
-**Configured Worker Role Defaults**:
-- `builder` → engine: `opencode`
-- `reviewer` → engine: `antigravity`
-- `coordinator` → engine: `codex`
-
-**Team Isolation & Boundaries**:
-- Team specifications are in `teams/<manager-name>/manager-report.md`. Workers read only their team directory. Codebase is at workspace root.
-- **Before editing ANY file, call `file_claim` with its path.** If BLOCKED, pick other work or coordinate. Call `file_release` when done.
-- Track progress via `task_list` / `task_update` and share decisions via `memory_set` with `[[wikilinks]]`.
-
-**Teams & Namespacing**:
-If your system prompt names a team, you belong to that team. Namespace ALL shared state by it: memory keys `team:<name>:...`, task titles `[<name>] ...`, and messages addressed within your team. Pass `team` in every `worker_spawn` call. Parallel teams never read each other's state.
-<!-- ATELIER:COORDINATION:END -->
