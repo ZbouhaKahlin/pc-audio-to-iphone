@@ -131,8 +131,9 @@ default ~15.6 ms timer granularity exceeds the scheduler's grace window.
   `target` where another ms of delay costs more than the patches it saves
   (`PATCH_COST_MS`). `prepare()` makes frames final just before they play: real
   sound, or the last wave repeated where nothing came, blended back into the real
-  sound. Waiting for the 99.7 % quantile instead cost 9 ms on the recorded WiFi and
-  did not sound cleaner. Do not write received sound into frames already final.
+  sound. Waiting for at least 99.5 % of the packets, as before, cost 9 ms more on the
+  recorded WiFi and did not sound cleaner. Do not write received sound into frames
+  already final.
 - `base` may fall only 3 ms at once, unless early packets keep coming for 150 ms
   (`measure()`). After a held-up audio thread it otherwise drops a little with every
   packet, and the player patches for seconds.
