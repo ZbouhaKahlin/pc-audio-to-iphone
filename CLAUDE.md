@@ -9,28 +9,26 @@ A free, WiFi-only bridge that streams a Windows PC's system audio to an iPhone
 the stream in a plain Safari page. See `README.md` for user-facing docs.
 
 ```
-                                        preferred: unordered/unreliable RTCDataChannel PCM → AudioWorklet
-WASAPI loopback (pyaudiowpatch) ────────┼ fallback 1: /pcm WebSocket PCM → AudioWorklet
-                                        fallback 2: aiortc → Opus/RTP → <audio>
+                                    preferred: unordered/unreliable RTCDataChannel PCM → AudioWorklet
+WASAPI loopback (ctypes) ───────────┼ fallback 1: /pcm WebSocket PCM → AudioWorklet
+                                    fallback 2: aiortc → Opus/RTP → <audio>
 ```
 
 ## Files
 
-- `server.py` — everything PC-side: capture thread, `POST /pcm-offer`
-  DataChannel signaling, `GET /pcm` WebSocket, `LoopbackAudioTrack`, WebRTC
-  audio signaling (`POST /offer`, aiortc offer/answer, no trickle ICE), and
-  static serving. `/pcm-offer` includes the DataChannel stream config in its
-  JSON answer; the channel itself carries only complete interleaved s16le
-  chunks. `/pcm` sends its config as the first WebSocket text message. One
-  process, ONE port (`--port`, 8080), normally HTTPS with an auto self-signed
-  certificate.
-- `index.html` — the receiver page. START prefers DataChannel PCM, then
-  WebSocket PCM, then the recvonly WebRTC `<audio>` fallback, tearing down each
-  failed path before trying the next. It labels the active transport and shows
-  its corresponding buffer metrics.
-- `pcm-player-worklet.js` — bounded PCM renderer. It resamples mono/stereo
-  capture to the AudioContext rate, prebuffers before playback, emits silence
-  on underrun, and periodically reports buffer/drop/underrun metrics.
+- `wasapi_loopback.py` — capture, straight on WASAPI through ctypes: event
+  driven, always 48 kHz stereo s16, follows the default output, keeps the device
+  awake with a silent stream (loopback delivers nothing while nothing plays).
+  That stream also asks for the shortest engine period (`IAudioClient3`).
+- `server.py` — puts the capture into packets and serves everything:
+  `POST /pcm-offer` (data channel), `GET /pcm` (WebSocket), `POST /offer`
+  (WebRTC audio, `LoopbackAudioTrack`), static files. One process, ONE port
+  (`--port`, 8080), normally HTTPS with an auto self-signed certificate.
+- `index.html` — the receiver page: transports and their fallback order, the
+  audio output and its repair, the measured delay.
+- `pcm-player-worklet.js` — the adaptive player: learns the WiFi's jitter, plays
+  as early as that allows, and detects Safari's hidden delay.
+- `verify.py`, `verify_player.mjs` — the checks, see below.
 - `requirements.txt` — pinned; tested on Python 3.12 / Windows 10.
 
 ## Run / verify
@@ -42,21 +40,23 @@ python -m venv .venv
 .\.venv\Scripts\python server.py --list-devices
 ```
 
-To verify changes without a phone, run `python verify.py` while the server is
-running. Its default `--transport all` checks DataChannel PCM, WebSocket PCM,
-and the existing WebRTC audio invariants. Use `--transport datachannel`,
-`--transport pcm-ws`, or `--transport webrtc` to isolate a path. The legacy
-`pcm` selector still means WebSocket PCM, and `both` retains its old WebSocket
-PCM + WebRTC meaning. Both PCM checks validate config/framing, tone cadence,
-and freshness; the DataChannel check also verifies `ordered == false` and
-`maxRetransmits == 0`. WebRTC audio verification measures both a real tone and
-silence and requires (a) packets/s ≈ 50, (b) zero PTS gaps, and (c) media-clock
-span ≈ wall-clock span. Exit code 0 = healthy.
+To verify changes without a phone:
+
+- `python verify.py` while the server runs: data channel, WebSocket and WebRTC
+  audio (`--transport datachannel|pcm-ws|webrtc` for one of them). WebRTC must
+  show about 50 packets/s, zero PTS gaps and matching clocks, in tone and silence.
+- `node verify_player.mjs` after any change to the worklet: the real file on
+  simulated WiFi, with limits on delay, silence and clicks.
+
+Playwright's WebKit for Windows has no Web Audio or WebRTC, so everything
+specific to Safari can only be confirmed on an iPhone.
 
 ## Hard-won invariants — do not regress these
 
-The scheduler in `LoopbackAudioTrack.recv()` is the heart of the project and
-has been broken in two opposite ways already:
+### WebRTC audio fallback
+
+The scheduler in `LoopbackAudioTrack.recv()` has been broken in two opposite
+ways already:
 
 1. **WASAPI loopback delivers NOTHING while the PC renders silence** (measured
    on real hardware, not a theory). Any design that emits RTP frames only when
@@ -74,68 +74,68 @@ behind (never rapid-fire catch-up), and a grace window ensures late-but-real
 chunks are never displaced by silence. Read the `recv()` docstring before
 touching any of it, and re-run the two-phase verification after.
 
-Other constraints:
+aiortc's Opus ptime is hard-coded to 20 ms (960 samples @ 48 kHz), so this path
+joins packets into 20 ms chunks. `timeBeginPeriod(1)` is required: Windows'
+default ~15.6 ms timer granularity exceeds the scheduler's grace window.
 
-- aiortc's Opus ptime is hard-coded to 20 ms (960 samples @ 48 kHz); capture
-  matches that packet duration.
-- `timeBeginPeriod(1)` is required — Windows' default ~15.6 ms timer
-  granularity exceeds the scheduler's grace window.
-- The depth-1 drop-stale queue in `LoopbackCapture` is the anti-buffering
-  knob; do not deepen it to "fix" glitches.
-- The preferred raw PCM transport is a browser-created RTCDataChannel with
-  label `pcm`, `ordered: false`, and `maxRetransmits: 0`, negotiated through
-  `POST /pcm-offer`. These W3C RTCDataChannel settings are intentional: old
-  audio must not be retransmitted or hold newer chunks behind it. This avoids
-  the WebSocket/TCP head-of-line stall while also bypassing Safari's WebRTC
-  media jitter buffer. Do not make the channel ordered or reliable.
-- Both raw PCM transports use this config object:
-  `{"type":"config","format":"s16le","sampleRate":...,"channels":...,"chunkMs":...}`.
-  For DataChannel PCM it is the `config` member of the `/pcm-offer` HTTP JSON
-  answer; the unordered channel carries binary PCM only, so configuration
-  cannot be reordered behind audio. For `GET /pcm`, it remains exactly the
-  first WebSocket text message before binary audio. Each binary message is one
-  complete capture chunk. Connections subscribe independently and must
-  unsubscribe in `finally`.
-- PCM must remain bounded end to end. Both transports use a depth-1 capture
-  subscriber queue and read the newest chunk after each send. The DataChannel
-  additionally checks aiortc's SCTP `bufferedAmount` against a two-chunk
-  congestion threshold; the WebSocket handler does not add its own application
-  FIFO. The worklet targets 40 ms, caps buffered source audio at 120 ms, and
-  drops oldest samples back toward the target when over cap. Those stable
-  values are shared by both raw PCM transports; do not lower them to chase
-  latency or replace any drop-stale mechanism with an unbounded queue.
-- The worklet preserves fractional resampling position across chunks/render
-  quanta, handles mono or stereo and non-48-kHz capture, and outputs stereo.
-  On underrun it renders zeros and re-enters prebuffering; it does not rapidly
-  restart on every small chunk.
-- PCM is not quality-reduced: DataChannel PCM and WebSocket PCM carry the same
-  captured s16le sample rate/channel count. Only their delivery semantics
-  differ. The WebRTC audio fallback encodes Opus.
-- Raw PCM is available only when AudioContext and AudioWorklet setup succeeds.
-  Try DataChannel PCM first, then WebSocket PCM, then WebRTC audio. The same
-  progression is automatic if an already-active transport later dies; guard
-  against stale close/error callbacks and never regress to a previously failed
-  path within the same START run. AudioWorklet requires a secure context: phone
-  LAN clients must use the HTTPS origin.
-  `--http` and certificate-generation fallback leave playback available
-  through WebRTC audio, but normally cannot use PCM on a phone. Each failed
-  attempt must cleanly tear down before the next begins. Never run transports
-  simultaneously; repeated START/cleanup must be idempotent.
-- AirPods Bluetooth latency is a separate, device-dependent floor. Do not
-  promise zero latency or a universal end-to-end millisecond number. Mobile
-  browsers may suspend AudioWorklet playback in the background even when wake
-  lock is requested.
-- No STUN/TURN needed: host ICE candidates work for LAN-only Safari playback.
-  Don't add them. HTTPS is required for the preferred AudioWorklet PCM path and
-  for Screen Wake Lock because both require a secure context. A self-signed
-  HTTPS origin provides one after the user accepts the certificate warning. If
-  a cert can't be made, or the server is deliberately run with `--http`, WebRTC
-  playback still works but PCM and wake lock normally do not on phone LAN
-  origins. (Mic mode, which originally justified the cert, was removed.)
-- The capture stream binds one device at startup; switching Windows' default
-  output requires a server restart (documented user-facing).
+### PCM path
 
-<!-- ATELIER:COORDINATION:START -->
+- **One packet, one WiFi frame.** 16-byte header (`<dd`: stream position in
+  frames, capture time in ms of the PC's clock) + the s16le sound of one engine
+  period, at most 5 ms = 976 bytes. Above 1200 bytes SCTP splits it, and losing
+  any piece loses all of it. Packet length follows the driver: never assume it.
+- **The engine period is shared.** Windows runs its audio engine at the shortest
+  period any stream asks for, so our silent stream sets it for every app: 128
+  frames (2.67 ms) on Realtek, where the default is 480. It stays that short for
+  about 7 s after the stream closes; wait 10 s before measuring the other mode.
+- The stream position advances with real time, also across lost sound. The player
+  computes lateness from it, so never restart or stretch it. Lost sound is sized
+  from Windows' own packet timestamps (`GetBuffer`'s QPC), never from arrival:
+  after a hold-up, old packets and the first new one arrive together, and a
+  position that is 60 ms short makes the player go silent for 2 s.
+- **No queue on the PC, no throttle on the page.** Every packet goes to the
+  player at once, and only the player decides what is too late. The earlier
+  one-in-flight throttle in the page discarded 6 % of the sound whenever the
+  phone rendered in blocks over 20 ms. The WebSocket path is bounded at 40 ms,
+  which needs `writer_limit`: aiohttp otherwise lets 256 KB pile up.
+- The server runs on `SelectorEventLoop`. Windows' default Proactor loop never
+  reports a UDP socket closed with a send under way, so a phone that vanished
+  stayed connected for good and Ctrl+C hung.
+- `_hold_window_open()` keeps aiortc's private SCTP `_cwnd` at 256 KB. Stock, it
+  sits near 4800 bytes and throttles this stream above 25 ms of round trip. This
+  is why aiortc is pinned; recheck it when upgrading.
+- The data channel is `ordered: false`, `maxRetransmits: 0`, label `pcm`. Old
+  audio must never hold back or displace newer audio.
+- No STUN/TURN: host candidates are enough on a LAN, and aiortc's default would
+  contact Google. ICE is limited to the address the phone's own request came in
+  on, because a VPN adapter otherwise joins the candidates.
+- The config (`PCM_CONFIG`) comes in the `/pcm-offer` answer, or as the first
+  WebSocket text message. After that binary = audio, text = ping/pong JSON.
+- Transports are tried in order (data channel, WebSocket, WebRTC audio), each at
+  most once per START and never two at a time. `openLink`/`closeLink` guard
+  against callbacks of an earlier link.
+
+### Player and Safari
+
+- `base` (fastest recent trip) + `target` (jitter quantiles) decide when a sample
+  plays. Late sound is caught up with at most 0.4 % speed, or one cross-faded jump
+  ahead. Never add a fixed prebuffer or a dead zone where excess delay may stay.
+- Never learn from a packet while the audio thread is held up (`heldUp()`). The
+  audio clock stands still then, the packet seems impossibly early, and `base`
+  drops: up to 2 s of silence.
+- **WebKit bug 293296**: a stalled audio thread leaves permanent hidden delay in
+  Safari's output, shared by all contexts of the same sample rate. No API shows
+  it. `watchOutput()` finds it from the wall clock, and the page swaps in a
+  context with a never used sample rate (hardware rate + 1, + 2, …). So: load and
+  compile everything while the context is still suspended, never while it runs.
+- `resume()` must run inside the tap, before any `await`.
+- `latencyHint` is ignored by Safari. `outputLatency` includes Bluetooth but not
+  the hidden delay, and must be read repeatedly.
+- AudioWorklet and Wake Lock need a secure context, hence the self-signed HTTPS.
+  `--http` leaves only the WebRTC fallback on a phone.
+- AirPods add about 130 to 180 ms over Bluetooth. No web page can change that.
+  Do not promise zero latency.
+
 ## Multi-agent coordination (Atelier)
 
 You are one of several AI agents working concurrently via the **atelier** MCP server.

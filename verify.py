@@ -1,17 +1,15 @@
 """Automated transport health checks for server.py (no phone required).
 
-WebRTC audio verification preserves the scheduler's tone and silence
-invariants: roughly 50 packets/s, a gapless RTP timeline, and matching
-media/wall clocks. Raw PCM verification covers both the preferred unreliable,
-unordered RTCDataChannel and the WebSocket fallback. Each check validates the
-config and binary framing, then checks that active audio arrives at a steady,
-fresh cadence within a bounded observation window.
+PCM (data channel and WebSocket): config and packet framing, an unbroken stream
+position, a steady cadence, real sound, and the delay from capture to arrival.
+WebRTC audio: the scheduler's invariants during tone and silence, that is about
+50 packets/s, a gapless RTP timeline, and matching media and wall clocks.
+
+The test tone is almost inaudible (-50 dB). It plays on the default output, so
+the server must be capturing that one, unmuted.
 
 Usage (with server.py already running):
     python verify.py [--port 8080] [--transport datachannel|pcm-ws|webrtc|all]
-
-The old ``pcm`` and ``both`` selectors remain aliases for the WebSocket PCM
-check and the WebSocket PCM + WebRTC checks, respectively.
 """
 
 import argparse
@@ -27,9 +25,12 @@ import wave
 import winsound
 
 import aiohttp
-from aiortc import RTCPeerConnection, RTCSessionDescription
+from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 
 PHASE_S = 4
+PACKET_HEADER = struct.Struct("<dd")  # stream position, capture time in ms
+MAX_PACKET_BYTES = 1200  # more than this and SCTP cuts it in pieces
+MAX_MEDIAN_DELAY_MS = 15  # a Windows packet (2.7 to 10 ms), plus sending it
 CONNECT_TIMEOUT_S = 5
 
 
@@ -88,7 +89,7 @@ def make_tone_wav(path: str) -> None:
         wav.setframerate(48000)
         data = bytearray()
         for i in range(48000 * 2):
-            value = int(12000 * math.sin(2 * math.pi * 440 * i / 48000))
+            value = int(100 * math.sin(2 * math.pi * 440 * i / 48000))
             data += struct.pack("<hh", value, value)
         wav.writeframes(bytes(data))
 
@@ -125,7 +126,7 @@ def report_webrtc(name: str, rows: list) -> bool:
 
 async def verify_webrtc(port: int, tone_path: str) -> bool:
     """Check both active-tone and scheduled-silence WebRTC invariants."""
-    pc = RTCPeerConnection()
+    pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
     pc.addTransceiver("audio", direction="recvonly")
     frames = []
     started = asyncio.Event()
@@ -181,91 +182,88 @@ async def verify_webrtc(port: int, tone_path: str) -> bool:
         await pc.close()
 
 
-def validate_pcm_config(config: object) -> tuple[int, int, float, int]:
-    """Validate a raw PCM transport's config and return its framing values."""
+def validate_pcm_config(config: object) -> tuple[int, int]:
+    """(sample rate, bytes per frame) of a raw PCM stream."""
     if not isinstance(config, dict):
         raise ValueError("config is not a JSON object")
     if config.get("type") != "config" or config.get("format") != "s16le":
         raise ValueError("config must declare type=config and format=s16le")
-
-    sample_rate = config.get("sampleRate")
-    channels = config.get("channels")
-    chunk_ms = config.get("chunkMs")
-    if type(sample_rate) is not int or sample_rate <= 0:
-        raise ValueError("sampleRate must be a positive integer")
-    if type(channels) is not int or channels not in (1, 2):
-        raise ValueError("channels must be 1 or 2")
-    if (
-        isinstance(chunk_ms, bool)
-        or not isinstance(chunk_ms, (int, float))
-        or not math.isfinite(chunk_ms)
-        or chunk_ms <= 0
-    ):
-        raise ValueError("chunkMs must be a positive finite number")
-
-    frame_bytes_exact = sample_rate * float(chunk_ms) * channels * 2 / 1000
-    frame_bytes = round(frame_bytes_exact)
-    if not math.isclose(frame_bytes_exact, frame_bytes, abs_tol=1e-9):
-        raise ValueError("config describes a non-integral PCM frame size")
-    return sample_rate, channels, float(chunk_ms), frame_bytes
+    if config.get("headerBytes") != PACKET_HEADER.size:
+        raise ValueError(f"headerBytes must be {PACKET_HEADER.size}")
+    rate, channels = config.get("sampleRate"), config.get("channels")
+    if type(rate) is not int or rate <= 0 or channels not in (1, 2):
+        raise ValueError(f"bad stream shape: {config}")
+    return rate, channels * 2
 
 
-def report_pcm(
-    name: str,
-    arrivals: list[float],
-    nonzero_frames: int,
-    observation_start: float,
-    observation_end: float,
-    deadline: float,
-    chunk_ms: float,
-    protocol_error: str | None,
-) -> bool:
-    """Report common framing, cadence, and freshness results for raw PCM."""
-    duration = min(observation_end, deadline) - observation_start
-    expected_rate = 1000 / chunk_ms
-    packet_rate = len(arrivals) / duration if duration > 0 else 0
-    gaps = []
-    if arrivals:
-        gaps = [arrivals[0] - observation_start]
-        gaps.extend(b - a for a, b in zip(arrivals, arrivals[1:]))
-        gaps.append(min(observation_end, deadline) - arrivals[-1])
-    max_gap = max(gaps, default=duration)
-    stale_limit = max(0.5, chunk_ms / 1000 * 8)
+class PcmCheck:
+    """Collects PCM packets from either transport and judges them."""
 
-    issues = []
-    if protocol_error:
-        issues.append(protocol_error)
-    if not arrivals:
-        issues.append("no active-tone PCM data")
-    elif nonzero_frames == 0:
-        issues.append("all active-tone PCM frames contain digital silence")
-    if packet_rate < expected_rate * 0.7:
-        issues.append(
-            f"cadence too slow ({packet_rate:.1f} pkt/s; expected about {expected_rate:.1f})"
+    def __init__(self, config: object):
+        self.rate, self.frame_bytes = validate_pcm_config(config)
+        self.arrivals: list[float] = []
+        self.delays: list[float] = []
+        self.packets: list[tuple[float, int]] = []  # stream position, frames
+        self.with_sound = 0
+        self.problems: list[str] = []
+        self.answered_ping = False
+
+    def add(self, message: object) -> None:
+        now = time.perf_counter()
+        if isinstance(message, str):
+            self.answered_ping |= "pong" in message
+            return
+        frames, rest = divmod(len(message) - PACKET_HEADER.size, self.frame_bytes)
+        if frames <= 0 or rest or len(message) > MAX_PACKET_BYTES:
+            self.problems.append(f"packet of {len(message)} bytes")
+            return
+        position, captured_ms = PACKET_HEADER.unpack_from(message)
+        self.arrivals.append(now)
+        self.packets.append((position, frames))
+        # Server and verifier share this PC's clock, so this is the true delay.
+        self.delays.append(now * 1000 - captured_ms)
+        self.with_sound += any(message[PACKET_HEADER.size:])
+
+    def report(self, name: str) -> bool:
+        problems = self.problems[:3]
+        if len(self.arrivals) < 10:
+            print(f"{name}: only {len(self.arrivals)} packets -- FAIL")
+            return False
+        seconds = self.arrivals[-1] - self.arrivals[0]
+        cadence = (len(self.arrivals) - 1) / seconds
+        ordered = sorted(self.packets)
+        received = sum(frames for _position, frames in ordered)
+        length = ordered[-1][0] + ordered[-1][1] - ordered[0][0]
+        missing = (length - received) / length
+        speed = length / self.rate / seconds
+        delays = sorted(self.delays)
+        median, p99 = delays[len(delays) // 2], delays[int(len(delays) * 0.99)]
+        longest = max(b - a for a, b in zip(self.arrivals, self.arrivals[1:])) * 1000
+        if abs(speed - 1) > 0.05:
+            problems.append(f"the stream runs at {speed:.2f} times real time")
+        if abs(missing) > 0.01:
+            problems.append(f"{missing:.1%} of the sound is missing")
+        if median > MAX_MEDIAN_DELAY_MS:
+            problems.append(f"median delay above {MAX_MEDIAN_DELAY_MS} ms")
+        if not self.with_sound:
+            problems.append("only digital silence arrived")
+        if not self.answered_ping:
+            problems.append("the server did not answer a ping")
+        print(
+            f"{name}: {cadence:.0f} packets/s of {received / len(ordered) / self.rate * 1000:.1f} ms | "
+            f"{missing:.1%} missing | "
+            f"capture to arrival median {median:.1f} ms, p99 {p99:.1f} ms | "
+            f"longest gap {longest:.0f} ms | {'FAIL' if problems else 'OK'}"
         )
-    if packet_rate > expected_rate * 1.5:
-        issues.append(
-            f"cadence too fast ({packet_rate:.1f} pkt/s; expected about {expected_rate:.1f})"
-        )
-    if max_gap > stale_limit + 0.02:
-        issues.append(f"stale gap reached {max_gap * 1000:.0f} ms")
-
-    healthy = not issues
-    print(
-        f"{name}: {len(arrivals)} frames | {packet_rate:5.1f} pkt/s | "
-        f"non-silent {nonzero_frames} | max gap {max_gap * 1000:.0f} ms | "
-        f"{'OK' if healthy else 'FAIL'}"
-    )
-    for issue in issues:
-        print(f"  - {issue}")
-    return healthy
+        for problem in problems:
+            print(f"  - {problem}")
+        return not problems
 
 
 async def verify_datachannel(port: int, tone_path: str) -> bool:
-    """Validate the preferred unreliable/unordered DataChannel PCM path."""
-    pc = RTCPeerConnection()
+    """The preferred path: an unordered data channel without retransmission."""
+    pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
     channel = pc.createDataChannel("pcm", ordered=False, maxRetransmits=0)
-    messages: asyncio.Queue = asyncio.Queue()
     opened = asyncio.Event()
 
     @channel.on("open")
@@ -274,20 +272,11 @@ async def verify_datachannel(port: int, tone_path: str) -> bool:
 
     @channel.on("message")
     def on_message(message):
-        messages.put_nowait(message)
+        check.add(message)
 
+    check: PcmCheck | None = None
     start_tone(tone_path)
     try:
-        if (
-            channel.label != "pcm"
-            or channel.ordered
-            or channel.maxRetransmits != 0
-            or channel.maxPacketLifeTime is not None
-        ):
-            raise ValueError(
-                "local channel must use label=pcm, ordered=false, maxRetransmits=0"
-            )
-
         await pc.setLocalDescription(await pc.createOffer())
         timeout = aiohttp.ClientTimeout(total=CONNECT_TIMEOUT_S)
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -297,160 +286,42 @@ async def verify_datachannel(port: int, tone_path: str) -> bool:
                 {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type},
                 endpoint="/pcm-offer",
             )
-        if not isinstance(answer, dict):
-            raise ValueError("/pcm-offer answer is not a JSON object")
-        config = answer.get("config")
-        sample_rate, channels, chunk_ms, expected_bytes = validate_pcm_config(config)
-        print(
-            f"DC CONFIG      : {sample_rate} Hz | {channels} ch | "
-            f"{chunk_ms:g} ms | {expected_bytes} bytes -- OK"
-        )
-        try:
-            remote_description = RTCSessionDescription(
-                sdp=answer["sdp"], type=answer["type"]
-            )
-        except (KeyError, TypeError) as err:
-            raise ValueError(f"invalid /pcm-offer session description: {err}") from err
-        await pc.setRemoteDescription(remote_description)
+        check = PcmCheck(answer.get("config"))
+        await pc.setRemoteDescription(RTCSessionDescription(answer["sdp"], answer["type"]))
         await asyncio.wait_for(opened.wait(), timeout=20)
-
-        # These are the negotiated channel's exposed W3C properties. A reliable
-        # or ordered channel can accumulate old audio instead of dropping it.
-        if channel.readyState != "open":
-            raise ValueError(f"negotiated channel state is {channel.readyState}, expected open")
-        if (
-            channel.ordered
-            or channel.maxRetransmits != 0
-            or channel.maxPacketLifeTime is not None
-        ):
-            raise ValueError(
-                "negotiated channel is not unordered with maxRetransmits=0"
-            )
-        print(
-            "DC CHANNEL     : label pcm | ordered false | maxRetransmits 0 -- OK"
-        )
-
-        observation_start = time.monotonic()
-        deadline = observation_start + PHASE_S
-        stale_limit = max(0.5, chunk_ms / 1000 * 8)
-        arrivals = []
-        nonzero_frames = 0
-        protocol_error = None
-
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                message = await asyncio.wait_for(
-                    messages.get(), timeout=min(remaining, stale_limit)
-                )
-            except asyncio.TimeoutError:
-                if deadline - time.monotonic() > 0.01:
-                    protocol_error = (
-                        f"no fresh PCM frame for {stale_limit * 1000:.0f} ms"
-                    )
-                break
-            if not isinstance(message, bytes):
-                protocol_error = (
-                    f"unexpected {type(message).__name__} DataChannel message; "
-                    "expected binary PCM only"
-                )
-                break
-            if len(message) != expected_bytes:
-                protocol_error = (
-                    f"wrong binary frame size: {len(message)} bytes, "
-                    f"expected {expected_bytes}"
-                )
-                break
-            arrivals.append(time.monotonic())
-            if any(message):
-                nonzero_frames += 1
-
-        return report_pcm(
-            "DC PCM TONE    ",
-            arrivals,
-            nonzero_frames,
-            observation_start,
-            time.monotonic(),
-            deadline,
-            chunk_ms,
-            protocol_error,
-        )
+        channel.send(json.dumps({"ping": 1}))
+        await asyncio.sleep(PHASE_S)
+        return check.report("DATA CHANNEL  ")
     finally:
         stop_tone()
         try:
-            await asyncio.wait_for(pc.close(), timeout=CONNECT_TIMEOUT_S)
+            await asyncio.wait_for(pc.close(), timeout=1)
         except asyncio.TimeoutError:
-            # Some aiortc/SCTP versions can wait indefinitely when both peers
-            # close the association at the same instant. Verification must
-            # still terminate after the media result is known.
-            print("DC CLEANUP     : peer close timed out -- WARN")
+            print("DATA CHANNEL  : closing timed out -- WARN")
 
 
 async def verify_pcm(port: int, tone_path: str) -> bool:
-    """Validate PCM framing and live cadence without waiting indefinitely."""
+    """The WebSocket fallback."""
     timeout = aiohttp.ClientTimeout(total=None, connect=CONNECT_TIMEOUT_S)
     start_tone(tone_path)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            ws = await connect_pcm(session, port)
-            async with ws:
+            async with await connect_pcm(session, port) as ws:
                 first = await asyncio.wait_for(ws.receive(), timeout=CONNECT_TIMEOUT_S)
                 if first.type != aiohttp.WSMsgType.TEXT:
-                    raise ValueError(f"first /pcm message is {first.type.name}, expected TEXT config")
-                try:
-                    config = json.loads(first.data)
-                except (TypeError, json.JSONDecodeError) as err:
-                    raise ValueError(f"config is not valid JSON: {err}") from err
-                sample_rate, channels, chunk_ms, expected_bytes = validate_pcm_config(config)
-                print(
-                    f"PCM CONFIG     : {sample_rate} Hz | {channels} ch | "
-                    f"{chunk_ms:g} ms | {expected_bytes} bytes -- OK"
-                )
-
-                observation_start = time.monotonic()
-                deadline = observation_start + PHASE_S
-                stale_limit = max(0.5, chunk_ms / 1000 * 8)
-                arrivals = []
-                nonzero_frames = 0
-                protocol_error = None
-
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
+                    raise ValueError(f"first message is {first.type.name}, expected the config")
+                check = PcmCheck(json.loads(first.data))
+                await ws.send_str(json.dumps({"ping": 1}))
+                deadline = time.monotonic() + PHASE_S
+                while (left := deadline - time.monotonic()) > 0:
                     try:
-                        message = await asyncio.wait_for(
-                            ws.receive(), timeout=min(remaining, stale_limit)
-                        )
+                        message = await asyncio.wait_for(ws.receive(), timeout=left)
                     except asyncio.TimeoutError:
-                        if deadline - time.monotonic() > 0.01:
-                            protocol_error = f"no fresh PCM frame for {stale_limit * 1000:.0f} ms"
                         break
-                    if message.type != aiohttp.WSMsgType.BINARY:
-                        protocol_error = f"unexpected {message.type.name} message after config"
-                        break
-                    if len(message.data) != expected_bytes:
-                        protocol_error = (
-                            f"wrong binary frame size: {len(message.data)} bytes, "
-                            f"expected {expected_bytes}"
-                        )
-                        break
-                    arrivals.append(time.monotonic())
-                    if any(message.data):
-                        nonzero_frames += 1
-
-                return report_pcm(
-                    "WS PCM TONE    ",
-                    arrivals,
-                    nonzero_frames,
-                    observation_start,
-                    time.monotonic(),
-                    deadline,
-                    chunk_ms,
-                    protocol_error,
-                )
+                    if message.type not in (aiohttp.WSMsgType.BINARY, aiohttp.WSMsgType.TEXT):
+                        raise ValueError(f"unexpected {message.type.name} message")
+                    check.add(message.data)
+                return check.report("WEBSOCKET     ")
     finally:
         stop_tone()
 

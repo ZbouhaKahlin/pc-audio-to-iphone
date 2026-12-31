@@ -28,9 +28,14 @@
   }
   #start:disabled { background: #000; color: #fff; opacity: 0.4; }
   #status { margin-top: 2.2rem; min-height: 1.4em; color: #fff; font-size: 1rem; }
+  #delay { margin: 0.5rem 0 0; min-height: 1.4em; font-size: 1rem; font-variant-numeric: tabular-nums; }
   #stats {
     margin-top: 0.5rem; min-height: 1.2em; color: #fff; opacity: 0.45;
     font-size: 0.85rem; font-variant-numeric: tabular-nums;
+  }
+  #mode {
+    margin-top: 1.4rem; padding: 0.7em 1.2em; border: 1px solid #fff; border-radius: 999px;
+    background: #000; color: #fff; opacity: 0.6; font-size: 0.85rem; touch-action: manipulation;
   }
 </style>
 </head>
@@ -40,7 +45,9 @@
   <p id="hint">Low-latency WiFi audio. AirPods Bluetooth still adds a fixed delay.</p>
   <button id="start">START</button>
   <p id="status">Tap Start to connect</p>
+  <p id="delay"></p>
   <p id="stats"></p>
+  <button id="mode"></button>
   <!-- playsinline + autoplay: sound still only starts after the user-gesture
        unlock performed inside the Start click handler (iOS Safari policy). -->
   <audio id="player" autoplay playsinline></audio>
@@ -49,155 +56,45 @@
 <script>
 "use strict";
 const startBtn = document.getElementById("start");
+const modeBtn = document.getElementById("mode");
 const statusEl = document.getElementById("status");
+const delayEl = document.getElementById("delay");
 const statsEl = document.getElementById("stats");
 const player = document.getElementById("player");
 
-let pc = null;
-let statsTimer = null;
-let prevRtp = null;
-let pcmContext = null;
-let pcmNode = null;
-let pcmSocket = null;
-let pcmPeerConnection = null;
-let pcmDataChannel = null;
-let pcmSetupTimer = null;
-let pcmTransportKind = null;
-let wakeLock = null;
-let wakeLockRequest = null;
+const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+const WORKLET_URL = "/pcm-player-worklet.js?v=6";
+const SETUP_TIMEOUT_MS = 6000;
+// Every browser on iOS is WebKit, whatever its name.
+const IS_WEBKIT = (navigator.vendor || "").startsWith("Apple");
+const STUCK_MS = 30;            // hidden Safari delay worth repairing
+const MAX_REPAIRS_PER_MINUTE = 4;
+const LOWEST_DELAY = { minTargetMs: 6, maxTargetMs: 60 };
+const FEWER_GAPS = { minTargetMs: 60, maxTargetMs: 150 };
+
 let runId = 0;
 let sessionActive = false;
-let fallbackStarted = false;
+let wakeLock = null;
+let wakeLockRequest = null;
 
 function setStatus(text) { statusEl.textContent = text; }
 
-// Live diagnostics: read the receive jitter buffer — the browser's share of the
-// total delay. (The rest is the fixed AirPods Bluetooth latency, which no page
-// can change.) ~50 packets/s arrive at 20 ms ptime.
-function startStats() {
-  stopStats();
-  statsTimer = setInterval(async () => {
-    if (!pc || pc.connectionState !== "connected") return;
-    try {
-      const report = await pc.getStats();
-      report.forEach((entry) => {
-        if (entry.type !== "inbound-rtp" || entry.kind !== "audio") return;
-        if (prevRtp && entry.jitterBufferDelay !== undefined) {
-          const delay = entry.jitterBufferDelay - prevRtp.jitterBufferDelay;
-          const count = entry.jitterBufferEmittedCount - prevRtp.jitterBufferEmittedCount;
-          const lost = Math.max(0, (entry.packetsLost || 0) - (prevRtp.packetsLost || 0));
-          if (count > 0) {
-            statsEl.textContent =
-              "WebRTC jitter buffer " + Math.round((delay / count) * 1000) +
-              " ms · " + lost + " pkt lost/s";
-          }
-        }
-        prevRtp = entry;
-      });
-    } catch (e) {}
-  }, 1000);
+function endSession(text) {
+  sessionActive = false;
+  runId += 1;
+  stopEverything();
+  releaseWakeLock();
+  startBtn.textContent = "START";
+  startBtn.disabled = false;
+  setStatus(text);
 }
 
-function stopStats() {
-  if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
-  prevRtp = null;
-  statsEl.textContent = "";
-}
-
-// The server expects a complete (non-trickle) offer in a single POST, so wait
-// until ICE gathering finishes. LAN host candidates gather near-instantly.
-function waitForIceGathering(connection) {
-  if (connection.iceGatheringState === "complete" || connection.signalingState === "closed") {
-    return Promise.resolve();
-  }
-  return new Promise((resolve) => {
-    const check = () => {
-      if (connection.iceGatheringState === "complete" || connection.signalingState === "closed") {
-        connection.removeEventListener("icegatheringstatechange", check);
-        connection.removeEventListener("signalingstatechange", check);
-        resolve();
-      }
-    };
-    connection.addEventListener("icegatheringstatechange", check);
-    connection.addEventListener("signalingstatechange", check);
-  });
-}
-
-function clearPcmSetupTimer() {
-  if (pcmSetupTimer) {
-    clearTimeout(pcmSetupTimer);
-    pcmSetupTimer = null;
-  }
-}
-
-function stopPcmSocket() {
-  const socket = pcmSocket;
-  pcmSocket = null;
-  if (socket) {
-    socket.onopen = null;
-    socket.onmessage = null;
-    socket.onerror = null;
-    socket.onclose = null;
-    try { socket.close(); } catch (e) {}
-  }
-}
-
-function stopPcmDataChannel() {
-  const channel = pcmDataChannel;
-  pcmDataChannel = null;
-  if (channel) {
-    channel.onopen = null;
-    channel.onmessage = null;
-    channel.onerror = null;
-    channel.onclose = null;
-    try { channel.close(); } catch (e) {}
-  }
-  const connection = pcmPeerConnection;
-  pcmPeerConnection = null;
-  if (connection) {
-    connection.onconnectionstatechange = null;
-    try { connection.close(); } catch (e) {}
-  }
-}
-
-function stopPcmNetwork() {
-  clearPcmSetupTimer();
-  stopPcmSocket();
-  stopPcmDataChannel();
-  pcmTransportKind = null;
-}
-
-function stopPcm() {
-  stopPcmNetwork();
-  const node = pcmNode;
-  pcmNode = null;
-  if (node) {
-    node.onprocessorerror = null;
-    node.port.onmessage = null;
-    try { node.port.postMessage({ type: "reset" }); } catch (e) {}
-    try { node.disconnect(); } catch (e) {}
-  }
-  const context = pcmContext;
-  pcmContext = null;
-  if (context && context.state !== "closed") context.close().catch(() => {});
-}
-
-function stopWebRtc() {
-  const connection = pc;
-  pc = null;
-  if (connection) {
-    connection.onconnectionstatechange = null;
-    try { connection.close(); } catch (e) {}
-  }
-  player.srcObject = null;
-}
-
-function cleanupTransports() {
-  stopStats();
-  stopPcm();
+function stopEverything() {
+  closeLink();
   stopWebRtc();
 }
 
+// --------------------------------------------------------------- wake lock
 async function releaseWakeLock() {
   const lock = wakeLock;
   wakeLock = null;
@@ -225,486 +122,521 @@ async function ensureWakeLock() {
   }
 }
 
-function pcmSupported() {
-  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-  return Boolean(AudioContextClass && window.AudioWorkletNode && window.WebSocket);
-}
+// ------------------------------------------------------------ audio output
+// An output is an AudioContext plus the player inside it. Everything slow
+// (loading and compiling the player) happens while the context is still
+// suspended: in Safari, a stall while it runs becomes permanent delay.
+let output = null;              // the one playing
+let spare = null;               // a loaded, never started one, ready to swap in
+let preparing = false;
+let incoming = null;            // the spare while it takes over
+let hardwareRate = 0;
+let rateStep = 0;
+let repairs = [];
+let streamConfig = null;        // last config, given to every new output
 
-function describePcmMetrics(metrics, protocolMetrics) {
-  const protocol = protocolMetrics.kind === "datachannel" ? "UDP PCM" : "TCP PCM";
-  let text = protocol + " · " + Math.round(protocolMetrics.packetsPerSecond || 0) + " pkt/s";
-  if (Number.isFinite(protocolMetrics.megabitsPerSecond)) {
-    text += " · " + protocolMetrics.megabitsPerSecond.toFixed(2) + " Mbps";
-  }
-  text += " · buffer " + Math.round(metrics.bufferedMs || 0) + " ms";
-  if (Number.isFinite(metrics.baseLatencyMs)) {
-    text += " · base " + Math.round(metrics.baseLatencyMs) + " ms";
-  }
-  if (Number.isFinite(metrics.outputLatencyMs)) {
-    text += " · output " + Math.round(metrics.outputLatencyMs) + " ms";
-  }
-  if (metrics.underruns) text += " · " + metrics.underruns + " underrun" + (metrics.underruns === 1 ? "" : "s");
-  if (metrics.droppedMs) text += " · dropped " + Math.round(metrics.droppedMs) + " ms";
-  return text;
-}
+// "playback" ignores the silent switch and may keep playing in the background.
+try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (e) {}
 
-async function startWebRtc(id, reason) {
-  if (id !== runId || fallbackStarted) return;
-  fallbackStarted = true;
-  stopPcm();
-  setStatus("WebRTC fallback — connecting…" + (reason ? " (" + reason + ")" : ""));
-
-  // Same-LAN only: host candidates are enough, no STUN/TURN servers needed.
-  let connection;
+async function createOutput() {
+  // Safari shares one hidden output queue between contexts of equal sample
+  // rate, stuck delay included. A rate never used before gets a clean queue.
+  const options = { latencyHint: "interactive" };
+  if (hardwareRate) {
+    rateStep += 1;
+    options.sampleRate = hardwareRate + rateStep;
+  }
+  const context = new AudioContextClass(options);
+  if (!hardwareRate) hardwareRate = context.sampleRate;
   try {
-    connection = new RTCPeerConnection({ iceServers: [] });
+    if (!context.audioWorklet) throw new Error("AudioWorklet is unavailable");
+    await context.audioWorklet.addModule(WORKLET_URL);
   } catch (err) {
-    setStatus("WebRTC fallback is unavailable: " + err.message);
-    startBtn.disabled = false;
-    sessionActive = false;
-    releaseWakeLock();
+    context.close().catch(() => {});
+    throw err;
+  }
+  const node = new AudioWorkletNode(context, "pcm-player", {
+    numberOfInputs: 0,
+    numberOfOutputs: 1,
+    outputChannelCount: [2],
+  });
+  const created = { context, node, stuckMs: 0 };
+  node.port.onmessage = (event) => handlePlayerMessage(created, event.data || {});
+  node.onprocessorerror = () => {
+    if (created === output && sessionActive) failLink("audio processor failed", true);
+  };
+  context.onstatechange = () => {
+    if (created === output && sessionActive) showOutputState();
+  };
+  node.connect(context.destination);
+  return created;
+}
+
+function destroyOutput(old) {
+  if (!old) return;
+  old.node.port.onmessage = null;
+  old.node.onprocessorerror = null;
+  old.context.onstatechange = null;
+  try { old.node.disconnect(); } catch (e) {}
+  if (old.context.state !== "closed") old.context.close().catch(() => {});
+}
+
+function configureOutput(target) {
+  if (!target || !streamConfig) return;
+  target.node.port.postMessage({
+    ...streamConfig,
+    streamId: link.streamId,
+    ...(smoothMode() ? FEWER_GAPS : LOWEST_DELAY),
+  });
+}
+
+function prepareSpare() {
+  if (!IS_WEBKIT || spare || preparing) return;
+  preparing = true;
+  createOutput().then((created) => {
+    spare = created;
+    preparing = false;
+  }).catch(() => {
+    setTimeout(() => { preparing = false; }, 5000);   // a stuck output asks again
+  });
+}
+
+function showOutputState() {
+  if (pc || !link) return;      // the fallback has its own, below
+  const paused = output.context.state !== "running";
+  const stuck = !paused && spare && output.repairRefused && output.stuckMs >= STUCK_MS;
+  startBtn.disabled = !paused && !stuck;
+  startBtn.textContent = paused ? "RESUME" : stuck ? "FIX DELAY" : "START";
+  if (paused) setStatus("Paused by the phone. Tap Resume.");
+  else if (stuck) {
+    setStatus("Safari is holding back " + Math.round(output.stuckMs) + " ms. Tap Fix delay.");
+  } else setStatus(link.played ? link.label : link.ready ? WAITING : "Connecting…");
+}
+
+// The phone may refuse without saying so, during a call for example. Then the
+// button has to come back.
+function resumeOutput() {
+  if (!output) return;
+  output.context.resume().catch(() => {});
+  setTimeout(() => {
+    if (sessionActive && output.context.state !== "running") showOutputState();
+  }, 1000);
+}
+
+// Swap the stuck output for the spare. Allowed without a tap only shortly after
+// one, so when the phone refuses, ask for the tap.
+async function repairOutput() {
+  if (incoming || !spare || !sessionActive) return;
+  const id = runId;
+  const next = spare;
+  spare = null;
+  incoming = next;
+  configureOutput(next);
+  next.context.resume().catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  if (id !== runId || incoming !== next) return;
+  if (next.context.state !== "running") {
+    incoming = null;
+    spare = next;
+    output.repairRefused = true;
+    showOutputState();
+  }
+}
+
+function finishRepair(next) {
+  const old = output;
+  output = next;
+  incoming = null;
+  destroyOutput(old);
+  showOutputState();
+  prepareSpare();
+}
+
+function handlePlayerMessage(from, message) {
+  if (message.type === "output") {
+    // Only Safari turns a stall into lasting delay.
+    from.stuckMs = IS_WEBKIT ? message.stallMs : 0;
+    from.burstMs = message.burstMs;
+    if (from !== output || from.stuckMs < STUCK_MS || !sessionActive || !link) return;
+    const now = performance.now();
+    repairs = repairs.filter((at) => now - at < 60000);
+    if (!spare) prepareSpare();
+    if (incoming || !spare || repairs.length >= MAX_REPAIRS_PER_MINUTE || from.repairRefused) return;
+    repairs.push(now);
+    repairOutput();
     return;
   }
-  pc = connection;
+  if (!link || message.streamId !== link.streamId) return;
+  if (message.type === "playing") {
+    if (from === incoming) finishRepair(from);
+    else if (from === output && !link.played) {
+      link.played = true;
+      showOutputState();
+      prepareSpare();
+    }
+  } else if (message.type === "metrics" && from === output) {
+    showMetrics(message);
+  }
+}
 
+// ------------------------------------------------------------- measurement
+// Offset between the PC's clock and ours: the ping with the shortest round trip
+// has the least room for error.
+function recordPong(sentAt, serverMs) {
+  const now = Date.now();
+  link.pings.push({ rtt: now - sentAt, offset: serverMs - (sentAt + now) / 2 });
+  if (link.pings.length > 16) link.pings.shift();
+}
+
+function ping() {
+  if (link && link.ready) {
+    try { link.send(JSON.stringify({ ping: Date.now() })); } catch (e) {}
+  }
+}
+
+function showMetrics(metrics) {
+  const best = link.pings.reduce((a, b) => (a && a.rtt <= b.rtt ? a : b), null);
+  if (best && metrics.playingCapturedMs !== null) {
+    const toPlayer = metrics.wallMs + best.offset - metrics.playingCapturedMs;
+    const reported = (output.context.outputLatency || 0) * 1000;
+    let text = "PC to phone " + Math.max(0, Math.round(toPlayer)) + " ms";
+    if (reported > 0) text += " · phone to ears about " + Math.round(reported) + " ms";
+    if (output.stuckMs >= STUCK_MS) text += " · stuck in Safari " + Math.round(output.stuckMs) + " ms";
+    delayEl.textContent = text;
+  }
+  const seconds = Math.max(0.001, (performance.now() - link.countedAt) / 1000);
+  let text = link.name + " · " + Math.round(link.packets / seconds) + " pkt/s · buffer " +
+    Math.round(metrics.bufferedMs) + " of " + Math.round(metrics.targetMs) + " ms";
+  if (best) text += " · ping " + Math.round(best.rtt) + " ms";
+  if (metrics.underruns) text += " · " + metrics.underruns + " gap" + (metrics.underruns === 1 ? "" : "s");
+  if (metrics.lostPackets) text += " · " + metrics.lostPackets + " lost";
+  statsEl.textContent = text;
+  link.packets = 0;
+  link.countedAt = performance.now();
+}
+
+// --------------------------------------------------------- PCM connections
+// Tried in this order, each at most once per START: data channel, WebSocket,
+// then the browser's own WebRTC audio. Never two at the same time.
+const WAITING = "Connected. Waiting for sound…";
+let link = null;
+let streamCounter = 0;
+
+function closeLink() {
+  const old = link;
+  link = null;
+  streamConfig = null;
+  delayEl.textContent = "";
+  statsEl.textContent = "";
+  if (!old) return;
+  clearTimeout(old.setupTimer);
+  clearInterval(old.pingTimer);
+  try { old.close(); } catch (e) {}
+  if (output) output.node.port.postMessage({ type: "reset" });
+  destroyOutput(incoming);      // a swap that was under way
+  incoming = null;
+}
+
+function openLink(run, name) {
+  closeLink();
+  streamCounter += 1;
+  link = {
+    run, name, streamId: streamCounter,
+    label: "Playing. Keep this page open.",
+    ready: false, played: false, configured: false, pings: [],
+    packets: 0, countedAt: performance.now(),
+    close() {}, send() {},
+  };
+  const opened = link;
+  link.setupTimer = setTimeout(() => {
+    if (link === opened && !(opened.ready && opened.configured)) failLink("no answer from the PC");
+  }, SETUP_TIMEOUT_MS);
+  let pingCount = 0;
+  link.pingTimer = setInterval(() => {
+    // Ten quick pings to settle the clock offset, then one a second.
+    pingCount += 1;
+    if (pingCount <= 10 || pingCount % 10 === 0) ping();
+  }, 100);
+  return link;
+}
+
+function failLink(reason, skipToWebRtc) {
+  if (!link) return;
+  const { run, name } = link;
+  closeLink();
+  if (name === "UDP" && !skipToWebRtc) openWebSocket(run, reason);
+  else startWebRtc(run, reason);
+}
+
+function linkReady() {
+  link.ready = true;
+  if (!link.played) setStatus(WAITING);
+}
+
+function applyConfig(config) {
+  if (
+    link.configured || !config || config.type !== "config" || config.format !== "s16le" ||
+    !(config.sampleRate > 0) || ![1, 2].includes(config.channels)
+  ) {
+    failLink("invalid stream configuration");
+    return false;
+  }
+  link.configured = true;
+  streamConfig = config;
+  configureOutput(output);
+  return true;
+}
+
+function receive(data) {
+  if (typeof data === "string") {
+    let message;
+    try { message = JSON.parse(data); } catch (e) { return failLink("invalid control message"); }
+    if (message.type === "config") applyConfig(message);
+    else if (Number.isFinite(message.pong)) recordPong(message.pong, message.now);
+    return;
+  }
+  if (!link.configured || !(data instanceof ArrayBuffer)) return;
+  link.packets += 1;
+  // Every packet goes on. The player knows best what is too late to use.
+  const streamId = link.streamId;
+  if (incoming) incoming.node.port.postMessage({ type: "audio", streamId, buffer: data.slice(0) });
+  output.node.port.postMessage({ type: "audio", streamId, buffer: data }, [data]);
+}
+
+// The PC expects one complete offer, so wait until all candidates are in it.
+function waitForIceGathering(connection) {
+  if (connection.iceGatheringState === "complete" || connection.signalingState === "closed") {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const check = () => {
+      if (connection.iceGatheringState === "complete" || connection.signalingState === "closed") {
+        connection.removeEventListener("icegatheringstatechange", check);
+        connection.removeEventListener("signalingstatechange", check);
+        resolve();
+      }
+    };
+    connection.addEventListener("icegatheringstatechange", check);
+    connection.addEventListener("signalingstatechange", check);
+  });
+}
+
+async function exchangeOffer(connection, url) {
+  await connection.setLocalDescription(await connection.createOffer());
+  await waitForIceGathering(connection);
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      sdp: connection.localDescription.sdp,
+      type: connection.localDescription.type,
+    }),
+  });
+  if (!response.ok) throw new Error("HTTP " + response.status);
+  return response.json();
+}
+
+async function openDataChannel(run) {
+  if (typeof window.RTCPeerConnection !== "function") return openWebSocket(run);
+  const self = openLink(run, "UDP");
+  const isCurrent = () => link === self && run === runId;
+  setStatus("Connecting…");
   try {
-    // Unlock audio while still inside the click gesture: iOS Safari only honors
-    // .play() calls traceable to a user interaction. Playing the (empty) element
-    // now grants playback for the stream arriving later. Playing the stream
-    // through the <audio> element (not Web Audio) is deliberate: a real playing
-    // media element is the most tolerant of the screen dimming under iOS.
-    player.play().catch(() => {});
+    const connection = new RTCPeerConnection({ iceServers: [] });
+    const channel = connection.createDataChannel("pcm", { ordered: false, maxRetransmits: 0 });
+    channel.binaryType = "arraybuffer";
+    self.send = (text) => { if (channel.readyState === "open") channel.send(text); };
+    self.close = () => {
+      channel.onopen = channel.onmessage = channel.onerror = channel.onclose = null;
+      connection.onconnectionstatechange = null;
+      channel.close();
+      connection.close();
+    };
+    channel.onopen = () => { if (isCurrent()) linkReady(); };
+    channel.onmessage = (event) => { if (isCurrent()) receive(event.data); };
+    channel.onerror = () => { if (isCurrent()) failLink("UDP channel failed"); };
+    channel.onclose = () => { if (isCurrent()) failLink("UDP channel closed"); };
+    connection.onconnectionstatechange = () => {
+      if (isCurrent() && ["failed", "closed"].includes(connection.connectionState)) {
+        failLink("UDP connection " + connection.connectionState);
+      }
+    };
+    const { config, ...answer } = await exchangeOffer(connection, "/pcm-offer");
+    // The config travels in this reliable answer, before any audio can.
+    if (!isCurrent() || !applyConfig(config)) return;
+    await connection.setRemoteDescription(answer);
+  } catch (err) {
+    if (isCurrent()) failLink(err.message);
+  }
+}
 
-    const transceiver = connection.addTransceiver("audio", { direction: "recvonly" });
-    // Ask for the minimum receive jitter buffer. Chrome/Firefox honor these;
-    // Safari implements neither, so on iPhone they're silently ignored (harmless).
-    const receiver = transceiver.receiver;
+function openWebSocket(run, reason) {
+  const self = openLink(run, "TCP");
+  const isCurrent = () => link === self && run === runId;
+  setStatus("Connecting over TCP…" + (reason ? " (" + reason + ")" : ""));
+  try {
+    const url = new URL("/pcm", window.location.href);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    const socket = new WebSocket(url);
+    socket.binaryType = "arraybuffer";
+    self.send = (text) => { if (socket.readyState === WebSocket.OPEN) socket.send(text); };
+    self.close = () => {
+      socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
+      socket.close();
+    };
+    socket.onopen = () => { if (isCurrent()) linkReady(); };
+    socket.onmessage = (event) => { if (isCurrent()) receive(event.data); };
+    socket.onerror = () => { if (isCurrent()) failLink("TCP connection failed"); };
+    socket.onclose = () => { if (isCurrent()) failLink("TCP connection closed"); };
+  } catch (err) {
+    failLink(err.message);
+  }
+}
+
+// --------------------------------------------------- WebRTC audio fallback
+let pc = null;
+let statsTimer = null;
+
+function showFallbackState() {
+  if (!pc || !sessionActive || pc.connectionState !== "connected") return;
+  startBtn.disabled = !player.paused;
+  startBtn.textContent = player.paused ? "RESUME" : "START";
+  setStatus(player.paused
+    ? "Paused by the phone. Tap Resume."
+    : "Playing on the slower fallback. Keep this page open.");
+}
+player.onpause = player.onplaying = showFallbackState;
+
+function stopWebRtc() {
+  clearInterval(statsTimer);
+  statsTimer = null;
+  const connection = pc;
+  pc = null;
+  if (connection) {
+    connection.onconnectionstatechange = null;
+    try { connection.close(); } catch (e) {}
+  }
+  player.srcObject = null;
+}
+
+function startWebRtcStats(connection) {
+  let previous = null;
+  statsTimer = setInterval(async () => {
+    try {
+      const report = await connection.getStats();
+      report.forEach((entry) => {
+        if (entry.type !== "inbound-rtp" || entry.kind !== "audio") return;
+        if (previous && entry.jitterBufferDelay !== undefined) {
+          const delay = entry.jitterBufferDelay - previous.jitterBufferDelay;
+          const count = entry.jitterBufferEmittedCount - previous.jitterBufferEmittedCount;
+          const lost = Math.max(0, (entry.packetsLost || 0) - (previous.packetsLost || 0));
+          if (count > 0) {
+            statsEl.textContent = "WebRTC jitter buffer " + Math.round(delay / count * 1000) +
+              " ms · " + lost + " lost/s";
+          }
+        }
+        previous = entry;
+      });
+    } catch (e) {}
+  }, 1000);
+}
+
+async function startWebRtc(run, reason) {
+  if (run !== runId || pc) return;
+  setStatus("Slower fallback, connecting…" + (reason ? " (" + reason + ")" : ""));
+  try {
+    const connection = new RTCPeerConnection({ iceServers: [] });
+    pc = connection;
+    const { receiver } = connection.addTransceiver("audio", { direction: "recvonly" });
+    // Chrome and Firefox honor these. Safari ignores them.
     try { if ("playoutDelayHint" in receiver) receiver.playoutDelayHint = 0; } catch (e) {}
     try { if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 0; } catch (e) {}
-
-    connection.addEventListener("track", (evt) => {
-      if (id !== runId || pc !== connection) return;
-      player.srcObject = evt.streams[0];
-      player.play().catch(() => setStatus("WebRTC fallback audio blocked — tap Start again"));
-    });
+    connection.ontrack = (event) => {
+      if (pc !== connection) return;
+      player.srcObject = event.streams[0];
+      player.play().catch(() => {
+        if (pc === connection) endSession("Sound was blocked. Tap Start again.");
+      });
+    };
+    connection.onconnectionstatechange = () => {
+      if (pc !== connection) return;
+      if (connection.connectionState === "connected") {
+        showFallbackState();
+        startWebRtcStats(connection);
+      } else if (["failed", "disconnected", "closed"].includes(connection.connectionState)) {
+        endSession("Disconnected. Tap Start to reconnect.");
+      }
+    };
+    const answer = await exchangeOffer(connection, "/offer");
+    if (pc === connection) await connection.setRemoteDescription(answer);
   } catch (err) {
-    if (id !== runId) return;
-    setStatus("Unable to connect: " + err.message);
-    startBtn.disabled = false;
-    sessionActive = false;
-    stopWebRtc();
-    releaseWakeLock();
-    return;
-  }
-
-  connection.addEventListener("connectionstatechange", () => {
-    if (id !== runId || pc !== connection) return;
-    if (connection.connectionState === "connected") {
-      setStatus("WebRTC fallback streaming — keep this page open & screen on");
-      startStats();
-    } else if (["failed", "disconnected", "closed"].includes(connection.connectionState)) {
-      setStatus("WebRTC fallback disconnected — tap Start to reconnect");
-      startBtn.disabled = false;
-      sessionActive = false;
-      cleanupTransports();
-      releaseWakeLock();
-    } else {
-      setStatus("WebRTC fallback — " + connection.connectionState);
-    }
-  });
-
-  try {
-    await connection.setLocalDescription(await connection.createOffer());
-    await waitForIceGathering(connection);
-    if (id !== runId || pc !== connection) return;
-    const response = await fetch("/offer", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        sdp: connection.localDescription.sdp,
-        type: connection.localDescription.type,
-      }),
-    });
-    if (!response.ok) throw new Error("signaling failed (HTTP " + response.status + ")");
-    if (id !== runId || pc !== connection) return;
-    await connection.setRemoteDescription(await response.json());
-  } catch (err) {
-    if (id !== runId || pc !== connection) return;
-    setStatus("WebRTC fallback failed: " + err.message);
-    startBtn.disabled = false;
-    sessionActive = false;
-    cleanupTransports();
-    releaseWakeLock();
-    return;
+    if (run === runId) endSession("Could not connect: " + err.message);
   }
 }
 
-async function fallBackToWebRtc(id, reason) {
-  if (id !== runId || fallbackStarted) return;
-  await startWebRtc(id, reason);
+// ---------------------------------------------------------------- controls
+function smoothMode() {
+  try { return localStorage.getItem("smooth") === "1"; } catch (e) { return false; }
 }
 
-async function startPcm(id) {
-  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-  let node = null;
-  let usefulPlayback = false;
-  let receivedConfig = false;
-  let audioInFlight = false;
-  let pendingAudio = null;
-  let mainThreadDroppedMs = 0;
-  let sourceRate = 0;
-  let sourceChannels = 0;
-  let transportGeneration = 0;
-  let receivedPackets = 0;
-  let receivedBytes = 0;
-  let protocolMetricsAt = performance.now();
-
-  function postAudio(targetNode, buffer) {
-    audioInFlight = true;
-    targetNode.port.postMessage({
-      type: "audio",
-      streamId: transportGeneration,
-      buffer,
-    }, [buffer]);
-  }
-
-  function enqueueLatestAudio(targetNode, buffer) {
-    const durationMs = buffer.byteLength * 1000 / (sourceRate * sourceChannels * 2);
-    if (audioInFlight) {
-      if (pendingAudio) mainThreadDroppedMs += pendingAudio.durationMs;
-      pendingAudio = { buffer, durationMs };
-      return;
-    }
-    postAudio(targetNode, buffer);
-  }
-
-  function resetStreamState(kind) {
-    transportGeneration += 1;
-    pcmTransportKind = kind;
-    usefulPlayback = false;
-    receivedConfig = false;
-    audioInFlight = false;
-    pendingAudio = null;
-    mainThreadDroppedMs = 0;
-    sourceRate = 0;
-    sourceChannels = 0;
-    receivedPackets = 0;
-    receivedBytes = 0;
-    protocolMetricsAt = performance.now();
-    if (node) node.port.postMessage({ type: "reset" });
-  }
-
-  function readProtocolMetrics() {
-    const now = performance.now();
-    const elapsedSeconds = Math.max(0.001, (now - protocolMetricsAt) / 1000);
-    const result = {
-      kind: pcmTransportKind,
-      packetsPerSecond: receivedPackets / elapsedSeconds,
-      megabitsPerSecond: receivedBytes * 8 / 1000000 / elapsedSeconds,
-    };
-    receivedPackets = 0;
-    receivedBytes = 0;
-    protocolMetricsAt = now;
-    return result;
-  }
-
-  function armSetupTimeout(kind, failTransport) {
-    clearPcmSetupTimer();
-    pcmSetupTimer = setTimeout(() => {
-      pcmSetupTimer = null;
-      if (id === runId && pcmTransportKind === kind && !usefulPlayback) {
-        failTransport(kind, "no stream configuration received");
-      }
-    }, 6000);
-  }
-
-  try {
-    const context = new AudioContextClass({ latencyHint: "interactive" });
-    pcmContext = context;
-    await context.resume();
-    if (id !== runId) return;
-    if (!context.audioWorklet) throw new Error("AudioWorklet is unavailable");
-    await context.audioWorklet.addModule("/pcm-player-worklet.js?v=3");
-    if (id !== runId) return;
-
-    node = new AudioWorkletNode(context, "pcm-player", {
-      numberOfInputs: 0,
-      numberOfOutputs: 1,
-      outputChannelCount: [2],
-    });
-    pcmNode = node;
-    node.connect(context.destination);
-
-    const baseLatencyMs = Number.isFinite(context.baseLatency)
-      ? context.baseLatency * 1000
-      : undefined;
-    const outputLatencyMs = Number.isFinite(context.outputLatency)
-      ? context.outputLatency * 1000
-      : undefined;
-
-    node.port.onmessage = (event) => {
-      if (id !== runId || pcmNode !== node) return;
-      const message = event.data || {};
-      if (message.streamId !== undefined && message.streamId !== transportGeneration) return;
-      if (message.type === "playing") {
-        usefulPlayback = true;
-        clearPcmSetupTimer();
-        const label = pcmTransportKind === "datachannel"
-          ? "Low-latency UDP PCM"
-          : "Low-latency TCP PCM";
-        setStatus(label + " streaming — keep this page open & screen on");
-      } else if (message.type === "consumed") {
-        audioInFlight = false;
-        if (pendingAudio) {
-          const latest = pendingAudio;
-          pendingAudio = null;
-          postAudio(node, latest.buffer);
-        }
-      } else if (message.type === "metrics") {
-        statsEl.textContent = describePcmMetrics({
-          ...message,
-          droppedMs: (message.droppedMs || 0) + mainThreadDroppedMs,
-          baseLatencyMs,
-          outputLatencyMs,
-        }, readProtocolMetrics());
-      }
-    };
-    node.onprocessorerror = () => {
-      if (!usefulPlayback) {
-        fallBackToWebRtc(id, "audio processor failed");
-      } else if (id === runId) {
-        setStatus("Low-latency PCM stopped — tap Start to reconnect");
-        startBtn.disabled = false;
-        sessionActive = false;
-        cleanupTransports();
-        releaseWakeLock();
-      }
-    };
-
-    function startWebSocketPcm(reason) {
-      if (id !== runId || fallbackStarted || pcmNode !== node) return;
-      clearPcmSetupTimer();
-      stopPcmDataChannel();
-      stopPcmSocket();
-      resetStreamState("websocket");
-      setStatus("Low-latency TCP PCM — connecting…" + (reason ? " (" + reason + ")" : ""));
-
-      let socket;
-      try {
-        const socketUrl = new URL("/pcm", window.location.href);
-        socketUrl.protocol = socketUrl.protocol === "https:" ? "wss:" : "ws:";
-        socket = new WebSocket(socketUrl);
-      } catch (err) {
-        fallBackToWebRtc(id, err.message);
-        return;
-      }
-      pcmSocket = socket;
-      socket.binaryType = "arraybuffer";
-
-      const failWebSocket = (failureReason) => {
-        if (id !== runId || pcmTransportKind !== "websocket" || pcmSocket !== socket) return;
-        fallBackToWebRtc(id, failureReason);
-      };
-
-      socket.onopen = () => {
-        if (id !== runId || pcmTransportKind !== "websocket" || pcmSocket !== socket) return;
-        setStatus("Low-latency TCP PCM connected — waiting for audio…");
-        statsEl.textContent = describePcmMetrics({
-          bufferedMs: 0,
-          baseLatencyMs,
-          outputLatencyMs,
-        }, readProtocolMetrics());
-      };
-      socket.onmessage = (event) => {
-        if (id !== runId || pcmTransportKind !== "websocket" || pcmSocket !== socket) return;
-        handlePcmMessage("websocket", event.data, failWebSocket);
-      };
-      socket.onerror = () => failWebSocket("PCM WebSocket connection failed");
-      socket.onclose = () => failWebSocket("PCM WebSocket connection closed");
-      armSetupTimeout("websocket", (_kind, failureReason) => failWebSocket(failureReason));
-    }
-
-    function applyPcmConfig(kind, config, failTransport) {
-      try {
-        if (id !== runId || pcmTransportKind !== kind) return false;
-        if (receivedConfig) throw new Error("duplicate configuration");
-        if (
-          !config || config.type !== "config" || config.format !== "s16le" ||
-          !Number.isFinite(config.sampleRate) || config.sampleRate <= 0 ||
-          ![1, 2].includes(config.channels) ||
-          !Number.isFinite(config.chunkMs) || config.chunkMs <= 0
-        ) throw new Error("invalid stream configuration");
-        receivedConfig = true;
-        sourceRate = config.sampleRate;
-        sourceChannels = config.channels;
-        node.port.postMessage({
-          type: "config",
-          sampleRate: config.sampleRate,
-          channels: config.channels,
-          targetMs: 40,
-          maxMs: 120,
-          streamId: transportGeneration,
-        });
-        // WebSocket config can only arrive after its connection opens. For the
-        // DataChannel, /pcm-offer returns config before setRemoteDescription,
-        // so keep the watchdog until the channel itself also opens.
-        if (kind !== "datachannel" || pcmDataChannel?.readyState === "open") {
-          clearPcmSetupTimer();
-        }
-        return true;
-      } catch (err) {
-        failTransport(err.message);
-        return false;
-      }
-    }
-
-    function handlePcmMessage(kind, data, failTransport) {
-      if (id !== runId || pcmTransportKind !== kind) return;
-      if (typeof data === "string") {
-        if (kind === "datachannel") {
-          failTransport("unexpected DataChannel control message");
-          return;
-        }
-        let config;
-        try {
-          config = JSON.parse(data);
-        } catch (err) {
-          failTransport("invalid stream configuration");
-          return;
-        }
-        applyPcmConfig(kind, config, failTransport);
-        return;
-      }
-
-      if (!receivedConfig || !(data instanceof ArrayBuffer)) {
-        failTransport("invalid PCM stream");
-        return;
-      }
-      receivedPackets += 1;
-      receivedBytes += data.byteLength;
-      enqueueLatestAudio(node, data);
-    }
-
-    async function startDataChannelPcm() {
-      if (id !== runId || fallbackStarted || pcmNode !== node) return;
-      if (typeof window.RTCPeerConnection !== "function") {
-        startWebSocketPcm("UDP PCM is unsupported in this browser");
-        return;
-      }
-
-      clearPcmSetupTimer();
-      stopPcmSocket();
-      stopPcmDataChannel();
-      resetStreamState("datachannel");
-      setStatus("Low-latency UDP PCM — connecting…");
-
-      let connection;
-      let channel;
-      try {
-        connection = new RTCPeerConnection({ iceServers: [] });
-        pcmPeerConnection = connection;
-        channel = connection.createDataChannel("pcm", {
-          ordered: false,
-          maxRetransmits: 0,
-        });
-        pcmDataChannel = channel;
-        channel.binaryType = "arraybuffer";
-      } catch (err) {
-        startWebSocketPcm(err.message);
-        return;
-      }
-
-      const failDataChannel = (failureReason) => {
-        if (
-          id !== runId || pcmTransportKind !== "datachannel" ||
-          pcmPeerConnection !== connection || pcmDataChannel !== channel
-        ) return;
-        startWebSocketPcm(failureReason);
-      };
-
-      channel.onopen = () => {
-        if (id !== runId || pcmTransportKind !== "datachannel" || pcmDataChannel !== channel) return;
-        if (receivedConfig) clearPcmSetupTimer();
-        setStatus("Low-latency UDP PCM connected — waiting for audio…");
-        statsEl.textContent = describePcmMetrics({
-          bufferedMs: 0,
-          baseLatencyMs,
-          outputLatencyMs,
-        }, readProtocolMetrics());
-      };
-      channel.onmessage = (event) => {
-        if (id !== runId || pcmTransportKind !== "datachannel" || pcmDataChannel !== channel) return;
-        handlePcmMessage("datachannel", event.data, failDataChannel);
-      };
-      channel.onerror = () => failDataChannel("UDP PCM channel failed");
-      channel.onclose = () => failDataChannel("UDP PCM channel closed");
-      connection.onconnectionstatechange = () => {
-        if (
-          id !== runId || pcmTransportKind !== "datachannel" ||
-          pcmPeerConnection !== connection
-        ) return;
-        if (["failed", "disconnected", "closed"].includes(connection.connectionState)) {
-          failDataChannel("UDP PCM connection " + connection.connectionState);
-        }
-      };
-      armSetupTimeout("datachannel", (_kind, failureReason) => failDataChannel(failureReason));
-
-      try {
-        await connection.setLocalDescription(await connection.createOffer());
-        await waitForIceGathering(connection);
-        if (id !== runId || pcmPeerConnection !== connection) return;
-        const response = await fetch("/pcm-offer", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            sdp: connection.localDescription.sdp,
-            type: connection.localDescription.type,
-          }),
-        });
-        if (!response.ok) throw new Error("UDP PCM signaling failed (HTTP " + response.status + ")");
-        if (id !== runId || pcmPeerConnection !== connection) return;
-        const answer = await response.json();
-        const { config, ...remoteDescription } = answer || {};
-        // The configuration travels reliably in the signaling response. Apply
-        // it before opening the unreliable, binary-only DataChannel.
-        if (!applyPcmConfig("datachannel", config, failDataChannel)) return;
-        if (id !== runId || pcmPeerConnection !== connection) return;
-        await connection.setRemoteDescription(remoteDescription);
-      } catch (err) {
-        failDataChannel(err.message);
-      }
-    }
-
-    await startDataChannelPcm();
-  } catch (err) {
-    if (id === runId) await fallBackToWebRtc(id, err.message);
-  }
+function showMode() {
+  modeBtn.textContent = smoothMode() ? "Mode: fewer gaps" : "Mode: lowest delay";
 }
 
-async function start() {
-  const id = ++runId;
-  sessionActive = true;
-  fallbackStarted = false;
-  cleanupTransports();
+modeBtn.addEventListener("click", () => {
+  try { localStorage.setItem("smooth", smoothMode() ? "0" : "1"); } catch (e) {}
+  showMode();
+  if (link && streamConfig) {
+    configureOutput(output);
+    configureOutput(incoming);
+  }
+});
+
+function start() {
   startBtn.disabled = true;
-  setStatus("Connecting…");
-  statsEl.textContent = "";
-
-  // Unlock media-element playback during the gesture so a later asynchronous
-  // WebRTC fallback is still allowed by iOS autoplay policy.
-  player.play().catch(() => {});
-
-  ensureWakeLock();
-  if (pcmSupported()) {
-    await startPcm(id);
-  } else {
-    await startWebRtc(id, "low-latency audio is unsupported in this browser");
+  // Button while playing: resume after a call, or repair a stuck output. Both
+  // need the tap itself, so nothing may be awaited before resume().
+  if (sessionActive) {
+    if (pc) player.play().catch(showFallbackState);
+    else if (output.context.state !== "running") resumeOutput();
+    else repairOutput();
+    return;
   }
+  const run = ++runId;
+  sessionActive = true;
+  stopEverything();
+  setStatus("Connecting…");
+  // Unlock the media element now, in case the WebRTC fallback needs it later.
+  player.play().catch(() => {});
+  if (output) output.repairRefused = false;
+  resumeOutput();
+  ensureWakeLock();
+  if (output) openDataChannel(run);
+  else startWebRtc(run, loadError);
 }
 
+// START waits for the player: a tap that comes earlier would have expired by
+// the time there is something to resume.
+let loadError = "low-delay audio is unsupported here";
+if (AudioContextClass && window.AudioWorkletNode) {
+  startBtn.disabled = true;
+  const ready = () => { if (!sessionActive) startBtn.disabled = false; };
+  createOutput()
+    .then((created) => { output = created; })
+    .catch((err) => { loadError = err.message; })
+    .finally(ready);
+  setTimeout(ready, SETUP_TIMEOUT_MS);
+}
+
+showMode();
 startBtn.addEventListener("click", start);
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") ensureWakeLock();
+  if (document.visibilityState !== "visible") return;
+  ensureWakeLock();
+  if (!sessionActive) return;
+  if (pc) {
+    if (player.paused) player.play().catch(() => {});
+  } else if (output && output.context.state !== "running") resumeOutput();
 });
 </script>
 </body>

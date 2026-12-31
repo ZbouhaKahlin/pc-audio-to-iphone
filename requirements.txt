@@ -1,6 +1,7 @@
 # Pinned to the versions this project was built and tested against
 # (Python 3.12, Windows 10).
 aiortc==1.14.0          # WebRTC stack + Opus encoding
+aioice==0.10.2          # server.py narrows its list of addresses, so keep this version
 aiohttp==3.14.1         # signaling endpoint + static file serving
-PyAudioWPatch==0.2.12.8 # PortAudio fork with WASAPI loopback support
+ifaddr==0.2.0           # lists network adapters (aioice already needs it)
 av==16.1.0              # PyAV (aiortc's codec backend; pinned for reproducibility)
