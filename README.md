@@ -106,6 +106,14 @@ attached (e.g. an unused monitor's HDMI audio).
 
 The page shows `PC to phone` (measured) and `phone to ears` (what iOS reports).
 
+**Measure it up to your ear.** While the page plays, hold one AirPod against the
+PC's microphone and run this. It plays 20 short chirps, listens for them, and
+prints the true delay, Bluetooth included. Nothing is saved or sent.
+
+```powershell
+.\.venv\Scripts\python measure_ear.py   # --list-mics and --mic to choose a microphone
+```
+
 - **Start the server before the game.** Windows makes every program queue its sound
   for 22 ms. When the server starts, it shortens that to about 12 ms for programs
   that open their sound from then on. That takes the PC's sound away for a fifth of
@@ -125,6 +133,10 @@ The page shows `PC to phone` (measured) and `phone to ears` (what iOS reports).
   90 ms. On those two channels they do not have to leave.
 - **Playing games?** Plug wired earbuds into the phone. That removes the
   Bluetooth step, which is most of what is left.
+- **Worth a try: Game Mode** (iOS 18 or later, not measured yet). Apple says it
+  lowers the delay of AirPods, but it only turns on for a game in full screen, not
+  for Safari. So start the page, then open any game from the App Store that lets
+  your own music play on, and leave it open. `measure_ear.py` shows whether it helps.
 - **Why not zero?** AirPods hide the same Bluetooth delay when you watch a video
   on the phone itself, because iOS holds the picture back to match.
 - Keep the page **in the foreground with the screen on**. It requests a screen

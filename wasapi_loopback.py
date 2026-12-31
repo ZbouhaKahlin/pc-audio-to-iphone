@@ -112,12 +112,13 @@ def _device_name(device) -> str:
         _release(store)
 
 
-def _open_device(device_id: str | None) -> _PTR:
-    """The device with this id, or the current default output for None."""
+def _open_device(device_id: str | None, kind: int = 0) -> _PTR:
+    """The device with this id, or for None the current default output (kind 0)
+    or microphone (kind 1)."""
     enumerator, device = _enumerator(), _PTR()
     try:
         if device_id is None:
-            _method(enumerator, 4, _U32, _U32, _PTR)(0, 0, C.byref(device))
+            _method(enumerator, 4, _U32, _U32, _PTR)(kind, 0, C.byref(device))
         else:
             _method(enumerator, 5, C.c_wchar_p, _PTR)(device_id, C.byref(device))
     finally:
@@ -134,12 +135,12 @@ def describe_device(device_id: str | None = None) -> tuple[str, str]:
         _release(device)
 
 
-def list_devices() -> list[tuple[str, str]]:
-    """(id, name) of every active output device."""
+def list_devices(kind: int = 0) -> list[tuple[str, str]]:
+    """(id, name) of every active output device, or microphone for kind 1."""
     enumerator, collection, count = _enumerator(), _PTR(), _U32()
     found = []
     try:
-        _method(enumerator, 3, _U32, _U32, _PTR)(0, 1, C.byref(collection))
+        _method(enumerator, 3, _U32, _U32, _PTR)(kind, 1, C.byref(collection))
         _method(collection, 3, _PTR)(C.byref(count))
         for index in range(count.value):
             device = _PTR()

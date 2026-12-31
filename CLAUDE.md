@@ -30,6 +30,8 @@ WASAPI loopback (ctypes) ───────────┼ fallback 1: /pcm W
   audio output and its repair, the measured delay.
 - `pcm-player-worklet.js` — the adaptive player: learns the WiFi's jitter, plays
   as early as that allows, and detects Safari's hidden delay.
+- `measure_ear.py` — the only check that includes Bluetooth: chirps on the PC, heard
+  by its microphone with an AirPod held against it. Needs a person and a phone.
 - `verify.py`, `verify_player.mjs` — the checks, see below. `wifi_trace.json` is
   what the second one replays: 12 s of real round trips to a phone on home WiFi.
 - `requirements.txt` — pinned; tested on Python 3.12 / Windows 10.
@@ -179,6 +181,14 @@ default ~15.6 ms timer granularity exceeds the scheduler's grace window.
   `--http` leaves only the WebRTC fallback on a phone.
 - AirPods add about 130 to 180 ms over Bluetooth. No web page can change that.
   Do not promise zero latency.
+- **Open lead: iOS Game Mode.** Apple says it lowers AirPods' delay; how much is not
+  published. It turns on only for a full-screen app marked as a game (`Info.plist`:
+  games category, `LSSupportsGameMode`, before iOS 18.6 `GCSupportsGameMode`), never
+  for Safari. On macOS it switches `bluetoothd` itself, so it may well cover the sound
+  of other apps. Not confirmed for iOS. WebKit lets Web Audio go on in the background
+  when `audioSession.type` is `playback` (bug 261554, fixed in 2024), and that type does
+  not mix: a game with a non-mixing audio session interrupts the page. Measure with
+  `measure_ear.py`, page in front against game in front, before building an app for it.
 
 ## Multi-agent coordination (Atelier)
 
