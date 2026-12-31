@@ -8,8 +8,12 @@ import vm from "node:vm";
 
 const RATE = 48000;
 const SECONDS = 30;
-const LOWEST = { minTargetMs: 6, maxTargetMs: 60 };
+const LOWEST = { minTargetMs: 1.5, maxTargetMs: 60 };
+const HEADER = 20;
 const FEWER_GAPS = { minTargetMs: 60, maxTargetMs: 150 };
+// 12 s of round trips to a phone on a home WiFi, at this stream's packet rate, in
+// 0.1 ms; null means no answer. Round trips, so the way there alone is shorter.
+const RECORDED = { trace: JSON.parse(fs.readFileSync(new URL("./wifi_trace.json", import.meta.url), "utf8")) };
 const source = fs.readFileSync(new URL("./pcm-player-worklet.js", import.meta.url), "utf8");
 
 // base + exponential jitter in ms, now and then a stall that holds everything
@@ -42,8 +46,9 @@ function arrivals(net, seed, driftPpm, packet, burst) {
   const burstMs = (packet * burst * 1000) / RATE;
   for (let i = 0; (i * packet) / RATE < SECONDS; i += 1) {
     const sent = (Math.floor(i / burst) + 1) * burstMs * (1 + driftPpm / 1e6);
-    if (chance() < (net.loss || 0)) continue;
-    let at = sent + net.base - Math.log(1 - chance()) * net.jitter;
+    const recorded = net.trace && net.trace[i % net.trace.length];
+    if (net.trace ? recorded === null : chance() < (net.loss || 0)) continue;
+    let at = sent + (net.trace ? recorded / 10 : net.base - Math.log(1 - chance()) * net.jitter);
     for (const [from, to] of stalls) if (at >= from && at < to) at = to;
     last = Math.max(last, at);
     packets.push({ frame: i * packet, at: last });
@@ -54,11 +59,12 @@ function arrivals(net, seed, driftPpm, packet, burst) {
 function play({
   net, seed = 1, mode = LOWEST, driftPpm = 0, block = 256, sine = false, freezeMs = 0,
   packet = 128, burst = 1, stallMs = 0, clockStepMs = 0, growBlock = 0, newMode = null,
+  safari = false,
 }) {
   let Player;
   let wall = 0;
   const world = {
-    ArrayBuffer, DataView, Int16Array, Float32Array, Date: { now: () => wall },
+    ArrayBuffer, DataView, Int16Array, Float32Array, Float64Array, Date: { now: () => wall },
     sampleRate: RATE, currentFrame: 0, currentTime: 0,
     AudioWorkletProcessor: class {
       constructor() { this.port = { sent: [], postMessage(m) { this.sent.push(m); } }; }
@@ -101,12 +107,17 @@ function play({
       if (held) wall = Math.floor(packets[next].at);
       const { frame } = packets[next];
       next += 1;
-      const buffer = new ArrayBuffer(16 + packet * 4);
+      // Like the server: the packet before this one comes along if it fits.
+      const repeated = burst === 1 ? packet : 0;
+      const buffer = new ArrayBuffer(HEADER + (repeated + packet) * 4);
       const header = new DataView(buffer);
       header.setFloat64(0, frame, true);
       header.setFloat64(8, (frame * 1000) / RATE, true);
-      const samples = new Int16Array(buffer, 16);
-      for (let k = 0; k < packet; k += 1) samples[2 * k] = samples[2 * k + 1] = value(frame + k);
+      header.setUint32(16, repeated, true);
+      const samples = new Int16Array(buffer, HEADER);
+      for (let k = 0; k < repeated + packet; k += 1) {
+        samples[2 * k] = samples[2 * k + 1] = value(frame - repeated + k);
+      }
       send({ type: "audio", streamId: 1, buffer });
     }
     if (held) wall = Math.floor(clock);
@@ -115,6 +126,8 @@ function play({
       world.currentTime = world.currentFrame / RATE;
       const left = new Float32Array(128);
       player.process([], [[left, new Float32Array(128)]]);
+      // Between two blocks, Safari already counts the next one.
+      if (safari) world.currentFrame += 128;
       for (let k = 0; k < 128; k += 1) {
         const x = left[k];
         if (ms > 1000) {
@@ -159,29 +172,33 @@ function check(name, options, limits) {
     : `delay ${result.delay.toFixed(0)} ms, p95 ${result.p95.toFixed(0)} ms`;
   console.log(
     `${name.padEnd(34)} ${shown} | silence ${result.silencePerMinute.toFixed(0)} ms/min | ` +
-    `${result.underruns} gaps, ${result.lostPackets} lost, ${result.jumps} jumps | ` +
+    `${result.patchedMs.toFixed(0)} ms patched, ${result.gaps} gaps, ${result.lostPackets} lost, ${result.jumps} jumps | ` +
     (problems.length ? "FAIL " + problems.join(", ") : "OK"),
   );
 }
 
-check("calm", { net: CALM }, { delay: 28, p95: 30, silencePerMinute: 0 });
-check("calm, 21 ms sound blocks", { net: CALM, block: 1024 }, { delay: 45, silencePerMinute: 60 });
-check("calm, clocks 200 ppm apart", { net: CALM, driftPpm: 200 }, { delay: 30, silencePerMinute: 20 });
-check("calm, clocks -200 ppm apart", { net: CALM, driftPpm: -200 }, { delay: 30, silencePerMinute: 20 });
-check("calm, driver without short period", { net: CALM, packet: 240, burst: 2 }, { delay: 28, p95: 30, silencePerMinute: 0 });
-check("typical", { net: TYPICAL }, { delay: 50, silencePerMinute: 300 });
-check("typical, fewer gaps", { net: TYPICAL, mode: FEWER_GAPS }, { delay: 75, silencePerMinute: 10 });
-check("bad", { net: BAD }, { delay: 75, silencePerMinute: 1000 });
-check("audio frozen for 200 ms", { net: CALM, freezeMs: 200 }, { delay: 30, p95: 40 });
+// Delays count from the first sample of a packet, so 2.7 ms of each is its length.
+check("recorded home WiFi", { net: RECORDED }, { delay: 17, p95: 18, silencePerMinute: 0, patchedMs: 120, gaps: 0 });
+check("recorded, Safari's block numbers", { net: RECORDED, safari: true }, { delay: 17, p95: 18, silencePerMinute: 0, patchedMs: 120, gaps: 0 });
+check("calm", { net: CALM }, { delay: 16, p95: 17, silencePerMinute: 0, patchedMs: 80, gaps: 0 });
+check("calm, 21 ms sound blocks", { net: CALM, block: 1024 }, { delay: 36, silencePerMinute: 0, gaps: 0 });
+check("calm, clocks 200 ppm apart", { net: CALM, driftPpm: 200 }, { delay: 18, silencePerMinute: 0, gaps: 0 });
+check("calm, clocks -200 ppm apart", { net: CALM, driftPpm: -200 }, { delay: 18, silencePerMinute: 0, gaps: 0 });
+check("calm, driver without short period", { net: CALM, packet: 240, burst: 2 }, { delay: 24, p95: 25, silencePerMinute: 0, gaps: 0 });
+check("typical", { net: TYPICAL }, { delay: 25, silencePerMinute: 30, patchedMs: 300 });
+check("typical, fewer gaps", { net: TYPICAL, mode: FEWER_GAPS }, { delay: 75, silencePerMinute: 0, patchedMs: 10, gaps: 0 });
+check("bad", { net: BAD }, { delay: 45, silencePerMinute: 300, patchedMs: 1200 });
+check("audio frozen for 200 ms", { net: CALM, freezeMs: 200 }, { delay: 18, p95: 30 });
 for (const stallMs of [60, 100, 200, 350]) {
-  check(`audio thread ${stallMs} ms late`, { net: CALM, stallMs }, { delay: 30, silencePerMinute: 20, stuckError: 12 });
+  check(`audio thread ${stallMs} ms late`, { net: CALM, stallMs }, { delay: 18, silencePerMinute: 20, stuckError: 12 });
 }
 // Those 2 s are lost whatever we do. Only the new start after them may add silence.
-check("audio thread 2 s late", { net: CALM, stallMs: 2000 }, { delay: 30, silencePerMinute: 4600, stuckError: 12 });
+check("audio thread 2 s late", { net: CALM, stallMs: 2000 }, { delay: 18, silencePerMinute: 4600, stuckError: 12 });
 // The page acts on 30 ms stuck, so these two must stay below that.
-check("phone clock set back 50 ms", { net: CALM, clockStepMs: 50 }, { delay: 30, silencePerMinute: 20, stuck: 25 });
-check("sound blocks grow to 43 ms", { net: CALM, growBlock: 2048 }, { silencePerMinute: 400, stuck: 25 });
+check("phone clock set back 50 ms", { net: CALM, clockStepMs: 50 }, { delay: 18, silencePerMinute: 20, stuck: 25 });
+check("sound blocks grow to 43 ms", { net: CALM, growBlock: 2048 }, { silencePerMinute: 400, patchedMs: 400, stuck: 25 });
 // 440 Hz at half volume moves 0.028 per sample; a click is far larger.
+check("sine, recorded home WiFi", { net: RECORDED, sine: true }, { largestStep: 0.06 });
 check("sine, typical", { net: TYPICAL, sine: true }, { largestStep: 0.06 });
 check("sine, bad", { net: BAD, sine: true }, { largestStep: 0.06 });
 check("sine, frozen for 200 ms", { net: CALM, sine: true, freezeMs: 200 }, { largestStep: 0.06 });

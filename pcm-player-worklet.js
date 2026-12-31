@@ -13,34 +13,47 @@
  * Calm Wi-Fi therefore gets a very small buffer, rough Wi-Fi a larger one, and
  * the extra delay is given back as soon as the Wi-Fi calms down.
  *
+ * It does not wait for the slowest packets. When a piece is missing at the moment
+ * it is due, late or lost alike, the player continues the sound from what it just
+ * played (see prepare()), and blends the real sound back in when that arrives. A
+ * few milliseconds of this are hard to hear; waiting for them would delay
+ * everything, always.
+ *
  * Corrections, from gentle to firm:
  *   - a speed change of at most MAX_SPEED, which also absorbs the difference
  *     between the PC's and the phone's clocks
  *   - a cross-faded jump ahead to the best matching spot, when over JUMP_MS late
- *   - silence with short fades, only when there is really nothing to play
+ *   - silence, only after PATCH_HOLD_MS + PATCH_FADE_MS without any sound
  */
 
-const PACKET_HEADER_BYTES = 16;
+const PACKET_HEADER_BYTES = 20;
 const HISTORY_S = 1.5;          // ring size: past audio (for jumps) + future audio
 const BASE_WINDOW_S = 2;        // `base` is the minimum of the last 2 to 4 s
-const BIN_MS = 1;               // jitter histogram resolution
-const BINS = 250;
-const MARGIN_MS = 2;            // on top of the measured jitter and one render block
-const MIN_TARGET_MS = 6;
+const TOO_EARLY_MS = 3;         // `base` may drop this much per BELIEVE_MS. Faster
+const BELIEVE_MS = 150;         // packets count once they have kept coming that long
+const BIN_MS = 0.5;             // jitter histogram resolution
+const BINS = 500;
+const MARGIN_MS = 1;            // on top of the measured jitter
+const MIN_TARGET_MS = 1.5;
 const MAX_TARGET_MS = 60;       // beyond this, gaps are better than more delay
-// Share of packets that must arrive in time. Covering nearly all small jitter is
-// cheap; covering every rare long stall would cost far more delay than it saves.
-const QUANTILE = 0.995;
-const SMALL_QUANTILE = 0.9997;
-const SMALL_MS = 25;
+const PATCH_COST_MS = 800;      // patching 1 % of the sound is as bad as 8 ms delay
 const MEMORY_S = 8;             // how long the histogram remembers
 const MAX_SPEED = 0.004;        // 0.4 %, about 7 cents: not audible
 const SPEED_GAIN = 0.25;        // speed change per second of error
 const JUMP_MS = 18;
+const JUMP_BACK_MS = 8;         // only while patches show that we play too early
 const JUMP_COOLDOWN_MS = 250;
 const JUMP_FADE_MS = 8;
 const JUMP_SEARCH_MS = 5;
 const EDGE_FADE_MS = 4;
+const PATCH_HOLD_MS = 12;       // a patch keeps its volume this long,
+const PATCH_FADE_MS = 40;       // then fades to silence over this long
+const PATCH_TEMPLATE_MS = 6;
+const PATCH_MIN_LAG_MS = 2.5;
+const PATCH_MAX_LAG_MS = 14;
+const PATCH_JOIN_MS = 1.5;      // smooths the step into a patch
+const PATCH_BLEND_MS = 4;       // back into the real sound
+const GAP_MS = 20;              // a patch longer than this is counted as a gap
 const RESYNC_MS = 400;          // timeline moved this much: start over
 const LEARN_MS = 250;           // listen to the network this long before playing
 const HICCUP_MS = 20;           // our own thread is this late: see watchOutput()
@@ -75,6 +88,7 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
     super();
     this.configured = false;
     this.streamId = 0;
+    this.nextFrame = 0;           // the block after the last one we rendered
     this.lagPeak = -Infinity;     // see watchOutput()
     this.lagMean = null;
     this.windowStart = 0;
@@ -111,10 +125,13 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
     this.channels = channels;
     this.streamId = message.streamId;
     this.size = Math.ceil(rate * HISTORY_S);
+    this.gapFrames = Math.round(rate * GAP_MS / 1000);
     this.left = new Float32Array(this.size);
     this.right = new Float32Array(this.size);
+    this.arrived = new Float64Array(this.size);   // which frame each slot really holds
     this.histogram = new Float32Array(BINS);
-    this.underruns = 0;
+    this.gaps = 0;
+    this.patchedFrames = 0;
     this.lostPackets = 0;
     this.latePackets = 0;
     this.jumps = 0;
@@ -125,18 +142,24 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
 
   // Forget the timeline. Counters stay: they describe the whole session.
   restart() {
+    this.tail = this.playing ? this.fadingTail() : null;
     this.writeEnd = -1;           // one past the newest frame received
     this.position = 0;            // next frame to play (fractional)
     this.playing = false;
     this.gain = 0;                // edge fade, 0..1
     this.speed = 0;
     this.fade = null;             // running cross-faded jump
-    this.tail = null;             // fade-out after running dry
+    this.prepared = 0;            // everything before this frame is final
+    this.patch = null;            // running patch
     this.lastJump = -Infinity;
     this.base = Infinity;
     this.baseNow = Infinity;
     this.baseBefore = Infinity;
     this.baseRotated = currentFrame;
+    this.baseBelieved = Infinity;
+    this.believedFrames = 0;
+    this.earlyFrames = 0;
+    this.lastPatch = -Infinity;
     this.captureAt = null;        // [frame, PC clock in ms] of the newest packet
     this.learnedAt = Infinity;
     this.histogram.fill(0);
@@ -145,19 +168,23 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
     this.targetMs = 20;
     this.left.fill(0);
     this.right.fill(0);
+    this.arrived.fill(-1);
   }
 
   // ------------------------------------------------------------- receiving
   receive(buffer) {
     const bytesPerFrame = this.channels * 2;
-    const frames = Math.floor((buffer.byteLength - PACKET_HEADER_BYTES) / bytesPerFrame);
-    if (frames <= 0 || frames > this.size / 4) return;
+    if (buffer.byteLength <= PACKET_HEADER_BYTES) return;
     const header = new DataView(buffer, 0, PACKET_HEADER_BYTES);
     const start = header.getFloat64(0, true);
     const capturedMs = header.getFloat64(8, true);
-    if (!Number.isFinite(start)) return;
+    const repeated = header.getUint32(16, true);  // frames of the packet before this one
+    const frames = Math.floor((buffer.byteLength - PACKET_HEADER_BYTES) / bytesPerFrame) - repeated;
+    if (!Number.isFinite(start) || frames <= 0 || frames > this.size / 4) return;
 
-    const travel = currentFrame / sampleRate - start / this.rate;
+    // Counted to the next block, the first that can use this packet. Between two
+    // blocks `currentFrame` is already that block in Safari, but the last one in Chrome.
+    const travel = this.nextFrame / sampleRate - start / this.rate;
     if (this.writeEnd >= 0 && (
       (this.base < Infinity && Math.abs(travel - this.base) * 1000 > RESYNC_MS) ||
       Math.abs(start - this.writeEnd) > this.size / 4
@@ -171,25 +198,25 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
       if (this.learnedAt === Infinity) this.learnedAt = currentFrame + LEARN_MS / 1000 * sampleRate;
     }
 
-    // Partly late counts as late: the gap it belongs in is already being played.
-    if (this.playing && start < this.position + TAPS / 2) {
-      this.latePackets += 1;
-      return;
+    if (this.writeEnd >= 0) {
+      const missing = start - repeated - this.writeEnd;
+      if (missing > 0) this.lostPackets += Math.round(missing / frames);
+      else if (start < this.writeEnd) this.lostPackets = Math.max(0, this.lostPackets - 1);
     }
-    if (this.writeEnd >= 0 && start > this.writeEnd) {
-      this.lostPackets += Math.round((start - this.writeEnd) / frames);
-      this.patchHole(this.writeEnd, start);
-    }
-    const samples = new Int16Array(buffer, PACKET_HEADER_BYTES, frames * this.channels);
+    // Whatever was due before now has been patched already.
+    const from = start - repeated;
+    const first = this.playing ? Math.max(from, this.prepared) : from;
+    if (first > start) this.latePackets += 1;
+    const samples = new Int16Array(buffer, PACKET_HEADER_BYTES, (repeated + frames) * this.channels);
     const stride = this.channels;
-    let index = this.wrap(start);
-    for (let frame = 0; frame < frames; frame += 1) {
-      const at = frame * stride;
+    let index = this.wrap(first);
+    for (let frame = first; frame < start + frames; frame += 1) {
+      const at = (frame - from) * stride;
       this.left[index] = samples[at] / 32768;
       this.right[index] = samples[at + stride - 1] / 32768;
+      this.arrived[index] = frame;
       index = index + 1 === this.size ? 0 : index + 1;
     }
-    if (this.hole && this.hole.end === start) this.finishHole(frames);
     if (start + frames > this.writeEnd) {
       this.writeEnd = start + frames;
       this.captureAt = [start, capturedMs];
@@ -197,6 +224,15 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
   }
 
   measure(travel, frames) {
+    // Wi-Fi does not suddenly get faster. A run of early packets means that our
+    // own thread has just been held up, or that the audio clock really moved.
+    const longEnough = BELIEVE_MS / 1000 * this.rate;
+    if (this.playing && (this.baseBelieved - travel) * 1000 > TOO_EARLY_MS) {
+      this.earlyFrames += frames;
+      if (this.earlyFrames < longEnough) return;
+      this.believedFrames = longEnough;
+    }
+    this.earlyFrames = 0;
     if (currentFrame - this.baseRotated > BASE_WINDOW_S * sampleRate) {
       this.baseBefore = this.baseNow;
       this.baseNow = Infinity;
@@ -204,6 +240,11 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
     }
     if (travel < this.baseNow) this.baseNow = travel;
     this.base = Math.min(this.baseNow, this.baseBefore);
+    this.believedFrames += frames;
+    if (!this.playing || this.believedFrames >= longEnough) {
+      this.baseBelieved = this.base;
+      this.believedFrames = 0;
+    }
 
     const bin = Math.min(BINS - 1, Math.floor((travel - this.base) * 1000 / BIN_MS));
     const keep = 1 - frames / (MEMORY_S * this.rate);
@@ -221,48 +262,122 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
       this.histogramWeight = weight;
       this.histogramStep = 1;
     }
-    const jitter = Math.max(
-      this.quantile(QUANTILE),
-      Math.min(SMALL_MS, this.quantile(SMALL_QUANTILE)),
-    );
-    const wanted = jitter + MARGIN_MS + 1000 * (128 + TAPS / 2) / sampleRate;
+    const wanted = this.bestWait() + MARGIN_MS + 1000 * (TAPS / 2 + 1) / this.rate;
     this.targetMs = Math.min(this.maxTargetMs, Math.max(this.minTargetMs, wanted));
   }
 
-  // Lateness in ms that this share of the remembered packets stayed under.
-  quantile(share) {
-    let above = this.histogramWeight * (1 - share);
-    let bin = BINS - 1;
-    while (bin > 0 && (above -= this.histogram[bin]) > 0) bin -= 1;
-    return (bin + 1) * BIN_MS;
+  // How long to wait for late packets, in ms: where one more millisecond of delay
+  // stops being worth the patches it would save.
+  bestWait() {
+    let late = this.histogramWeight;
+    let best = 0;
+    let lowest = Infinity;
+    for (let bin = 0; bin < BINS && late > 0; bin += 1) {
+      late -= this.histogram[bin];
+      const wait = (bin + 1) * BIN_MS;
+      const cost = wait + PATCH_COST_MS * Math.max(0, late) / this.histogramWeight;
+      if (cost < lowest) { lowest = cost; best = wait; }
+      if (wait > lowest) break;
+    }
+    return best;
   }
 
-  // A lost packet: bridge it by mirroring the sound on both sides, which has no
-  // step at either edge. Until the far side is known, fade the near side out.
-  patchHole(from, to) {
-    const length = to - from;
-    this.hole = { from, end: to };
-    const fade = Math.min(length, Math.round(this.rate * EDGE_FADE_MS / 1000));
-    for (let k = 0; k < length; k += 1) {
-      const gain = k < fade ? 1 - k / fade : 0;
-      const target = this.wrap(from + k);
-      const source = this.wrap(from - 1 - Math.min(k, fade));
-      this.left[target] = this.left[source] * gain;
-      this.right[target] = this.right[source] * gain;
+  // -------------------------------------------------------------- patching
+  // Make every frame before `end` final: real sound where it arrived, a patch
+  // where it did not, and a blend from the patch into the sound after it.
+  prepare(end) {
+    for (let frame = this.prepared; frame < end; frame += 1) {
+      const index = this.wrap(frame);
+      const real = this.arrived[index] === frame;
+      if (real && !this.patch) continue;
+      if (!real) {
+        if (!this.patch || this.patch.blended) this.startPatch(frame);
+        this.patch.missing += 1;
+        this.lastPatch = currentFrame;
+        if (this.patch.missing === this.gapFrames) this.gaps += 1;
+      }
+      const patch = this.patch;
+      this.patchSample(frame - patch.from);
+      if (real) {
+        const mix = 1 - (patch.blended + 1) / (patch.blend + 1);
+        this.left[index] += (this.patchL - this.left[index]) * mix;
+        this.right[index] += (this.patchR - this.right[index]) * mix;
+        patch.blended += 1;
+        if (patch.blended >= patch.blend) this.patch = null;
+      } else {
+        const join = Math.max(0, 1 - (frame - patch.from) / patch.join);
+        this.left[index] = this.patchL + patch.stepL * join;
+        this.right[index] = this.patchR + patch.stepR * join;
+        this.patchedFrames += 1;
+      }
     }
+    this.prepared = Math.max(this.prepared, end);
   }
 
-  finishHole(available) {
-    const { from, end } = this.hole;
-    this.hole = null;
-    const fade = Math.min(end - from, available, Math.round(this.rate * EDGE_FADE_MS / 1000));
-    for (let k = 1; k <= fade; k += 1) {
-      const gain = 1 - (k - 1) / fade;
-      const target = this.wrap(end - k);
-      const source = this.wrap(end + k - 1);
-      this.left[target] += this.left[source] * gain;
-      this.right[target] += this.right[source] * gain;
+  // Find how long the most recent wave is, so that repeating it continues the
+  // sound: the lag at which the last few milliseconds match what came before.
+  startPatch(from) {
+    const ms = this.rate / 1000;
+    const template = Math.round(PATCH_TEMPLATE_MS * ms);
+    const shortest = Math.round(PATCH_MIN_LAG_MS * ms);
+    const longest = Math.round(PATCH_MAX_LAG_MS * ms);
+    const score = (lag) => {
+      let dot = 0;
+      let energy = 1e-9;
+      for (let k = 1; k <= template; k += 3) {
+        const x = this.wrap(from - k);
+        const y = this.wrap(from - k - lag);
+        const now = this.left[x] + this.right[x];
+        const then = this.left[y] + this.right[y];
+        dot += now * then;
+        energy += then * then;
+      }
+      return dot / Math.sqrt(energy);
+    };
+    let lag = longest;
+    let best = -Infinity;
+    for (let candidate = longest; candidate >= shortest; candidate -= 4) {
+      const value = score(candidate);
+      if (value > best) { best = value; lag = candidate; }
     }
+    const near = lag;
+    for (let candidate = near - 3; candidate <= near + 3; candidate += 1) {
+      const value = score(candidate);
+      if (value > best) { best = value; lag = candidate; }
+    }
+    const patch = {
+      from, lag, missing: 0, blended: 0,
+      blend: Math.round(PATCH_BLEND_MS * ms),
+      join: Math.round(PATCH_JOIN_MS * ms),
+      stepL: 0, stepR: 0,
+    };
+    this.patch = patch;
+    // What is left of a step between the last sample and the patch fades out.
+    const before = this.wrap(from - 1);
+    this.patchSample(-1);
+    patch.stepL = this.left[before] - this.patchL;
+    patch.stepR = this.right[before] - this.patchR;
+  }
+
+  // Sample `k` of the endlessly repeated last wave, into this.patchL/patchR.
+  patchSample(k) {
+    const { from, lag } = this.patch;
+    const ms = this.rate / 1000;
+    const phase = k < 0 ? k + lag : k % lag;
+    const at = this.wrap(from - lag + phase);
+    this.patchL = this.left[at];
+    this.patchR = this.right[at];
+    // The end of the wave leans towards what came before its start, so that the
+    // next repetition follows without a step.
+    const lean = (phase - lag * 0.75) / (lag * 0.25);
+    if (lean > 0) {
+      const earlier = this.wrap(from - 2 * lag + phase);
+      this.patchL += (this.left[earlier] - this.patchL) * lean;
+      this.patchR += (this.right[earlier] - this.patchR) * lean;
+    }
+    const gain = Math.min(1, Math.max(0, 1 - (k / ms - PATCH_HOLD_MS) / PATCH_FADE_MS));
+    this.patchL *= gain;
+    this.patchR *= gain;
   }
 
   // --------------------------------------------------------------- playing
@@ -307,6 +422,7 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
     const newest = this.writeEnd - length * 1.01 - TAPS;
     const oldest = Math.max(this.writeEnd - this.size + length * 2, 0);
     const from = Math.floor(this.position);
+    this.prepare(from + length + TAPS);           // what it is compared with
     let best = null;
     let bestScore = -Infinity;
     for (let offset = -search; offset <= search; offset += 3) {
@@ -394,14 +510,15 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
 
   process(_inputs, outputs) {
     this.watchOutput();
+    this.nextFrame = currentFrame + 128;
     const output = outputs[0];
     if (!output || output.length === 0) return true;
     const outLeft = output[0];
     const outRight = output[1] || output[0];
     outLeft.fill(0);
     outRight.fill(0);
+    if (this.tail) this.playTail(outLeft, outRight);
     if (!this.configured || this.writeEnd < 0) return true;
-    if (this.tail) this.playTail(outLeft, outRight, 0);
 
     const now = currentFrame / sampleRate;
     // Where playback should be: `target` behind the fastest possible moment.
@@ -415,6 +532,7 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
         return true;
       }
       this.position = Math.max(ideal, this.writeEnd - this.size / 2);
+      this.prepared = Math.floor(this.position) - TAPS;
       this.playing = true;
       this.gain = 0;
       this.speed = 0;
@@ -423,8 +541,9 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
     }
 
     const error = (ideal - this.position) / this.rate;       // > 0: running late
-    // Only ever forward: slowing down is gentler than repeating sound.
-    if (!this.fade && error * 1000 > JUMP_MS &&
+    // Back only when it is needed now: slowing down is gentler than repeating sound.
+    const patching = currentFrame - this.lastPatch < sampleRate / 10;
+    if (!this.fade && (error * 1000 > JUMP_MS || (patching && error * 1000 < -JUMP_BACK_MS)) &&
         currentFrame - this.lastJump > JUMP_COOLDOWN_MS / 1000 * sampleRate) {
       this.jump(ideal);
     }
@@ -433,16 +552,10 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
     const step = ratio * (1 + this.speed);
     const edge = 1 / (sampleRate * EDGE_FADE_MS / 1000);
 
+    const furthest = this.fade ? Math.max(this.fade.position, this.position) : this.position;
+    this.prepare(Math.ceil(furthest + need));
+
     for (let i = 0; i < outLeft.length; i += 1) {
-      const room = this.writeEnd - this.position - TAPS / 2;
-      if (room <= 0) {
-        this.underruns += 1;
-        this.playing = false;
-        this.fade = null;
-        this.tail = { position: this.position - ratio, gain: this.gain };
-        this.playTail(outLeft, outRight, i);
-        break;
-      }
       if (this.gain < 1) this.gain = Math.min(1, this.gain + edge);
       this.read(this.position);
       let l = this.outL;
@@ -467,18 +580,27 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
     return true;
   }
 
-  // Nothing left to play: run the last few milliseconds backwards while fading
-  // out, so the stop does not click. May take more than one block.
-  playTail(outLeft, outRight, from) {
-    const edge = 1000 / (sampleRate * EDGE_FADE_MS);
-    for (let i = from; i < outLeft.length && this.tail; i += 1) {
-      this.read(this.tail.position);
-      outLeft[i] += this.outL * this.tail.gain;
-      outRight[i] += this.outR * this.tail.gain;
-      this.tail.position -= this.rate / sampleRate;
-      this.tail.gain -= edge;
-      if (this.tail.gain <= 0) this.tail = null;
+  // Starting over in the middle of a sound: run its last few milliseconds
+  // backwards while fading out, so that the stop does not click.
+  fadingTail() {
+    const length = Math.round(sampleRate * EDGE_FADE_MS / 1000);
+    const tail = { left: new Float32Array(length), right: new Float32Array(length), at: 0 };
+    for (let k = 0; k < length; k += 1) {
+      this.read(this.position - (k + 1) * this.rate / sampleRate);
+      const gain = this.gain * (1 - (k + 1) / length);
+      tail.left[k] = this.outL * gain;
+      tail.right[k] = this.outR * gain;
     }
+    return tail;
+  }
+
+  playTail(outLeft, outRight) {
+    const tail = this.tail;
+    for (let i = 0; i < outLeft.length && tail.at < tail.left.length; i += 1, tail.at += 1) {
+      outLeft[i] += tail.left[tail.at];
+      outRight[i] += tail.right[tail.at];
+    }
+    if (tail.at >= tail.left.length) this.tail = null;
   }
 
   reportMetrics() {
@@ -497,7 +619,8 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
       bufferedMs: this.playing ? Math.max(0, this.writeEnd - this.position) * 1000 / this.rate : 0,
       targetMs: this.targetMs,
       speed: this.speed,
-      underruns: this.underruns,
+      gaps: this.gaps,
+      patchedMs: this.patchedFrames * 1000 / this.rate,
       lostPackets: this.lostPackets,
       latePackets: this.latePackets,
       jumps: this.jumps,

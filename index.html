@@ -63,13 +63,13 @@ const statsEl = document.getElementById("stats");
 const player = document.getElementById("player");
 
 const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-const WORKLET_URL = "/pcm-player-worklet.js?v=6";
+const WORKLET_URL = "/pcm-player-worklet.js?v=7";
 const SETUP_TIMEOUT_MS = 6000;
 // Every browser on iOS is WebKit, whatever its name.
 const IS_WEBKIT = (navigator.vendor || "").startsWith("Apple");
 const STUCK_MS = 30;            // hidden Safari delay worth repairing
 const MAX_REPAIRS_PER_MINUTE = 4;
-const LOWEST_DELAY = { minTargetMs: 6, maxTargetMs: 60 };
+const LOWEST_DELAY = { minTargetMs: 1.5, maxTargetMs: 60 };
 const FEWER_GAPS = { minTargetMs: 60, maxTargetMs: 150 };
 
 let runId = 0;
@@ -308,7 +308,7 @@ function showMetrics(metrics) {
   let text = link.name + " · " + Math.round(link.packets / seconds) + " pkt/s · buffer " +
     Math.round(metrics.bufferedMs) + " of " + Math.round(metrics.targetMs) + " ms";
   if (best) text += " · ping " + Math.round(best.rtt) + " ms";
-  if (metrics.underruns) text += " · " + metrics.underruns + " gap" + (metrics.underruns === 1 ? "" : "s");
+  if (metrics.gaps) text += " · " + metrics.gaps + " gap" + (metrics.gaps === 1 ? "" : "s");
   if (metrics.lostPackets) text += " · " + metrics.lostPackets + " lost";
   statsEl.textContent = text;
   link.packets = 0;

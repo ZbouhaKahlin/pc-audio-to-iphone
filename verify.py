@@ -28,7 +28,7 @@ import aiohttp
 from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 
 PHASE_S = 4
-PACKET_HEADER = struct.Struct("<dd")  # stream position, capture time in ms
+PACKET_HEADER = struct.Struct("<ddI")  # stream position, capture time in ms, repeated frames
 MAX_PACKET_BYTES = 1200  # more than this and SCTP cuts it in pieces
 MAX_MEDIAN_DELAY_MS = 15  # a Windows packet (2.7 to 10 ms), plus sending it
 CONNECT_TIMEOUT_S = 5
@@ -205,6 +205,8 @@ class PcmCheck:
         self.delays: list[float] = []
         self.packets: list[tuple[float, int]] = []  # stream position, frames
         self.with_sound = 0
+        self.repeats = 0
+        self.previous: tuple[float, bytes] = (0.0, b"")  # end position, samples
         self.problems: list[str] = []
         self.answered_ping = False
 
@@ -213,16 +215,23 @@ class PcmCheck:
         if isinstance(message, str):
             self.answered_ping |= "pong" in message
             return
-        frames, rest = divmod(len(message) - PACKET_HEADER.size, self.frame_bytes)
+        position, captured_ms, repeated = PACKET_HEADER.unpack_from(message)
+        new = PACKET_HEADER.size + repeated * self.frame_bytes
+        frames, rest = divmod(len(message) - new, self.frame_bytes)
         if frames <= 0 or rest or len(message) > MAX_PACKET_BYTES:
-            self.problems.append(f"packet of {len(message)} bytes")
+            self.problems.append(f"packet of {len(message)} bytes, {repeated} frames repeated")
             return
-        position, captured_ms = PACKET_HEADER.unpack_from(message)
+        end, samples = self.previous
+        if repeated and end == position:
+            self.repeats += 1
+            if message[PACKET_HEADER.size:new] != samples:
+                self.problems.append("a repeated packet differs from the original")
+        self.previous = (position + frames, message[new:])
         self.arrivals.append(now)
         self.packets.append((position, frames))
         # Server and verifier share this PC's clock, so this is the true delay.
         self.delays.append(now * 1000 - captured_ms)
-        self.with_sound += any(message[PACKET_HEADER.size:])
+        self.with_sound += any(message[new:])
 
     def report(self, name: str) -> bool:
         problems = self.problems[:3]
@@ -251,7 +260,7 @@ class PcmCheck:
             problems.append("the server did not answer a ping")
         print(
             f"{name}: {cadence:.0f} packets/s of {received / len(ordered) / self.rate * 1000:.1f} ms | "
-            f"{missing:.1%} missing | "
+            f"{missing:.1%} missing, {self.repeats / len(ordered):.0%} sent twice | "
             f"capture to arrival median {median:.1f} ms, p99 {p99:.1f} ms | "
             f"longest gap {longest:.0f} ms | {'FAIL' if problems else 'OK'}"
         )

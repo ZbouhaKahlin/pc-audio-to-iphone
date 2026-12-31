@@ -50,15 +50,17 @@ from wasapi_loopback import CHANNELS, FRAME_BYTES, RATE, LoopbackStream, describ
 ROOT = Path(__file__).parent
 DEFAULT_PORT = 8080
 
-# One wire packet: a 16-byte header, then interleaved s16le samples.
-#   float64  position of its first sample in the stream, counted in frames
+# One wire packet: a 20-byte header, then interleaved s16le samples.
+#   float64  position of its first new sample in the stream, counted in frames
 #   float64  when that sample was captured, in ms of this PC's clock (pc_clock_ms)
+#   uint32   how many frames of the packet before are repeated ahead of the new ones
 # A packet is what Windows hands over at once (2.7 ms on a typical driver), cut to
-# at most 5 ms. That is 976 bytes, which fits one WiFi packet: a 20 ms chunk in
+# at most 5 ms. That is 980 bytes, which fits one WiFi packet: a 20 ms chunk in
 # four pieces was lost whole with any one of them.
 MAX_PACKET_FRAMES = RATE * 5 // 1000
 BYTES_PER_MS = RATE * FRAME_BYTES // 1000
-PACKET_HEADER = struct.Struct("<dd")
+PACKET_HEADER = struct.Struct("<ddI")
+MAX_PACKET_BYTES = 1200  # SCTP cuts anything longer in pieces
 PCM_CONFIG = {
     "type": "config",
     "format": "s16le",
@@ -114,7 +116,7 @@ class LoopbackCapture:
 
         packets = []
         for offset in range(0, frames, MAX_PACKET_FRAMES):
-            header = PACKET_HEADER.pack(self._frame + offset, (started + offset / RATE) * 1000)
+            header = PACKET_HEADER.pack(self._frame + offset, (started + offset / RATE) * 1000, 0)
             packets.append(
                 header + pcm[offset * FRAME_BYTES:(offset + MAX_PACKET_FRAMES) * FRAME_BYTES]
             )
@@ -351,11 +353,11 @@ def _new_peer(app: web.Application) -> RTCPeerConnection:
 # aiortc's congestion window starts at 3600 bytes and stays near 4800, so audio
 # waits for acknowledgements as soon as the round trip exceeds 25 ms, and falls
 # to one packet per round trip after an outage. Our stream is a constant
-# 1.6 Mbit/s on a private LAN: there is nothing to back off from. aiortc drops
-# unacknowledged packets after about 1 s (200 KB), so this is never reached.
-SCTP_WINDOW_BYTES = 256 * 1024
+# 3.2 Mbit/s on a private LAN: there is nothing to back off from. aiortc drops
+# unacknowledged packets after about 1 s (400 KB), so this is never reached.
+SCTP_WINDOW_BYTES = 512 * 1024
 # Only an unreachable phone fills this. More would arrive too late to play.
-MAX_BUFFERED_BYTES = 60 * BYTES_PER_MS
+MAX_BUFFERED_BYTES = 120 * BYTES_PER_MS  # 60 ms, everything being sent twice
 
 
 def _hold_window_open(pc: RTCPeerConnection) -> None:
@@ -410,9 +412,18 @@ async def _stream_pcm_data_channel(app: web.Application, pc: RTCPeerConnection, 
     capture: LoopbackCapture = app["capture"]
     closed = asyncio.Event()
     sent = dropped = 0
+    before = (0.0, b"")  # where the last packet ended, and its samples
 
     def on_packet(packet: bytes) -> None:
-        nonlocal sent, dropped
+        nonlocal sent, dropped, before
+        # Nothing is ever sent again here, so each packet brings the one before it
+        # along: a lost packet is made good 2.7 ms later, without any waiting.
+        position, captured, _repeated = PACKET_HEADER.unpack_from(packet)
+        samples = packet[PACKET_HEADER.size:]
+        end, earlier = before
+        before = (position + len(samples) // FRAME_BYTES, samples)
+        if end == position and len(packet) + len(earlier) <= MAX_PACKET_BYTES:
+            packet = PACKET_HEADER.pack(position, captured, len(earlier) // FRAME_BYTES) + earlier + samples
         if channel.readyState != "open":
             return
         if channel.bufferedAmount > MAX_BUFFERED_BYTES:

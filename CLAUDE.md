@@ -28,7 +28,8 @@ WASAPI loopback (ctypes) ───────────┼ fallback 1: /pcm W
   audio output and its repair, the measured delay.
 - `pcm-player-worklet.js` — the adaptive player: learns the WiFi's jitter, plays
   as early as that allows, and detects Safari's hidden delay.
-- `verify.py`, `verify_player.mjs` — the checks, see below.
+- `verify.py`, `verify_player.mjs` — the checks, see below. `wifi_trace.json` is
+  what the second one replays: 12 s of real round trips to a phone on home WiFi.
 - `requirements.txt` — pinned; tested on Python 3.12 / Windows 10.
 
 ## Run / verify
@@ -80,10 +81,16 @@ default ~15.6 ms timer granularity exceeds the scheduler's grace window.
 
 ### PCM path
 
-- **One packet, one WiFi frame.** 16-byte header (`<dd`: stream position in
-  frames, capture time in ms of the PC's clock) + the s16le sound of one engine
-  period, at most 5 ms = 976 bytes. Above 1200 bytes SCTP splits it, and losing
-  any piece loses all of it. Packet length follows the driver: never assume it.
+- **One packet, one WiFi frame.** 20-byte header (`<ddI`: stream position in
+  frames, capture time in ms of the PC's clock, number of repeated frames) + the
+  s16le sound of one engine period, at most 5 ms = 980 bytes. Above 1200 bytes SCTP
+  splits it, and losing any piece loses all of it. Packet length follows the
+  driver: never assume it.
+- **Every data channel packet carries the one before it**, ahead of its own sound,
+  when both fit in 1200 bytes (not with 5 ms packets). The position in the header
+  is that of the new sound. Lost packets come one at a time on real WiFi (18 of
+  4500, never more than 2 in a row), so this makes them good one packet later. TCP
+  and WebRTC audio have their own way and repeat nothing.
 - **The engine period is shared.** Windows runs its audio engine at the shortest
   period any stream asks for, so our silent stream sets it for every app: 128
   frames (2.67 ms) on Realtek, where the default is 480. It stays that short for
@@ -101,7 +108,7 @@ default ~15.6 ms timer granularity exceeds the scheduler's grace window.
 - The server runs on `SelectorEventLoop`. Windows' default Proactor loop never
   reports a UDP socket closed with a send under way, so a phone that vanished
   stayed connected for good and Ctrl+C hung.
-- `_hold_window_open()` keeps aiortc's private SCTP `_cwnd` at 256 KB. Stock, it
+- `_hold_window_open()` keeps aiortc's private SCTP `_cwnd` at 512 KB. Stock, it
   sits near 4800 bytes and throttles this stream above 25 ms of round trip. This
   is why aiortc is pinned; recheck it when upgrading.
 - The data channel is `ordered: false`, `maxRetransmits: 0`, label `pcm`. Old
@@ -117,9 +124,21 @@ default ~15.6 ms timer granularity exceeds the scheduler's grace window.
 
 ### Player and Safari
 
-- `base` (fastest recent trip) + `target` (jitter quantiles) decide when a sample
-  plays. Late sound is caught up with at most 0.4 % speed, or one cross-faded jump
-  ahead. Never add a fixed prebuffer or a dead zone where excess delay may stay.
+- `base` (fastest recent trip) + `target` decide when a sample plays. Late sound is
+  caught up with at most 0.4 % speed, or one cross-faded jump ahead. Never add a
+  fixed prebuffer or a dead zone where excess delay may stay.
+- **The player does not wait for the slowest packets.** `bestWait()` picks the
+  `target` where another ms of delay costs more than the patches it saves
+  (`PATCH_COST_MS`). `prepare()` makes frames final just before they play: real
+  sound, or the last wave repeated where nothing came, blended back into the real
+  sound. Waiting for the 99.7 % quantile instead cost 9 ms on the recorded WiFi and
+  did not sound cleaner. Do not write received sound into frames already final.
+- `base` may fall only 3 ms at once, unless early packets keep coming for 150 ms
+  (`measure()`). After a held-up audio thread it otherwise drops a little with every
+  packet, and the player patches for seconds.
+- Travel time is counted to `nextFrame`, not `currentFrame`: between two render
+  blocks WebKit already shows the next block, Chrome still the last. `currentFrame`
+  made Safari wait 2.7 ms for nothing. `verify_player.mjs` checks both.
 - Never learn from a packet while the audio thread is held up (`heldUp()`). The
   audio clock stands still then, the packet seems impossibly early, and `base`
   drops: up to 2 s of silence.

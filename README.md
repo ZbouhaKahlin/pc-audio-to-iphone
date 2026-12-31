@@ -22,8 +22,10 @@ Windows audio ──WASAPI loopback──▶ server.py ──WiFi──▶ phone
   server in the cloud, no account.
 - **Low delay by design**: 2.7 ms packets of raw PCM over an unreliable WebRTC
   data channel, and a player that keeps only as much buffer as your WiFi needs
-  at that moment. The page shows the delay it measures. WebSocket PCM and
-  WebRTC + Opus remain automatic fallbacks.
+  at that moment. Every packet is sent twice, and what still comes too late is
+  filled in from the sound before it instead of making everything wait. The page
+  shows the delay it measures. WebSocket PCM and WebRTC + Opus remain automatic
+  fallbacks.
 
 ## Requirements
 
@@ -96,8 +98,9 @@ attached (e.g. an unused monitor's HDMI audio).
 
 | Step | Delay | Can this app change it? |
 | --- | --- | --- |
+| The game or player queues its sound in Windows | often about 20 ms | No, each program decides this itself |
 | Windows hands over the sound | about 3 ms, or 10 ms if the sound driver allows no less | Yes, it asks Windows for its shortest packets |
-| WiFi, plus the buffer that hides its jitter | about 10 ms on calm WiFi, up to 60 ms on bad WiFi | Yes, it adapts by itself |
+| WiFi, plus the buffer that hides its jitter | about 10 ms on good WiFi, up to 60 ms on bad WiFi | Yes, it adapts by itself |
 | Safari's own sound output | about 5 to 10 ms, **or hundreds of ms when stuck** | It detects this and repairs it |
 | Bluetooth to AirPods | about 130 to 180 ms | No. This is the largest part |
 
@@ -109,8 +112,8 @@ The page shows `PC to phone` (measured) and `phone to ears` (what iOS reports).
   START again does not help. The page notices the stall and moves to a fresh
   output. If iOS wants a tap for that, the button says **FIX DELAY**.
 - **Mode: lowest delay / fewer gaps.** The first keeps the buffer as small as
-  the WiFi allows. If you hear short dropouts, tap it to switch to a steady
-  60 ms or more.
+  the WiFi allows, and fills in the few pieces that come too late. If you hear
+  rough spots or dropouts, tap it to switch to a steady 60 ms or more.
 - **Use 5 GHz WiFi on channel 44 or 149.** iPhones regularly leave the WiFi
   channel to look for AirDrop devices, which can hold sound back for up to
   90 ms. On those two channels they do not have to leave.
@@ -157,7 +160,7 @@ listening device.
 | Large delay | Look at the numbers on the page. A high `PC to phone` means WiFi trouble. If the page does not show it at all, you are on the slow fallback: open the `https://` URL. If the numbers look fine but the sound is clearly later, close Safari completely and open the page again. |
 | Connects but silent | Is the PC actually playing audio? Is the PC volume up (loopback is post-volume)? |
 | The PC's own sound crackles while streaming | Start the server with `--normal-engine`. It leaves Windows at its usual 10 ms packets, for a few ms more delay. |
-| Choppy audio | Tap `Mode: lowest delay` to switch to `fewer gaps`. Move closer to the router; prefer 5 GHz over 2.4 GHz. |
+| Rough or choppy audio | Tap `Mode: lowest delay` to switch to `fewer gaps`. Move closer to the router; prefer 5 GHz over 2.4 GHz. |
 | Safari warns the page isn't private | Expected — the URL is HTTPS with a self-signed cert. Tap *Show Details → visit this website*. It's your own PC on your LAN; accepting it enables the secure context needed for preferred PCM and wake lock. |
 
 ## Development
@@ -173,7 +176,8 @@ and the delay from capture to arrival, and for WebRTC the scheduler (about 50
 packets/s, zero PTS gaps, matching clocks during tone and silence). It plays an
 almost inaudible tone on the default output, which must be the one captured and
 not muted. `verify_player.mjs` runs the real player code and checks delay, gaps
-and clicks on calm, typical and bad WiFi, and when the phone itself hiccups.
+and clicks on calm, typical and bad WiFi, on a recording of a real home WiFi
+(`wifi_trace.json`), and when the phone itself hiccups.
 
 ## License
 
