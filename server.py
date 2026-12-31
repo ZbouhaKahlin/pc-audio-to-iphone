@@ -1,176 +1,153 @@
 """
 server.py — stream a Windows PC's system audio to an iPhone over WiFi.
 
-    WASAPI loopback (pyaudiowpatch) -> LoopbackAudioTrack (aiortc) -> Opus/RTP -> mobile Safari
+    WASAPI loopback (wasapi_loopback.py) -> small PCM packets -> phone browser
 
-aiohttp serves index.html, low-latency PCM over an unreliable RTCDataChannel
-(POST /pcm-offer), PCM over WebSocket (GET /pcm), and the WebRTC signaling
-fallback (POST /offer). The server generates a self-signed certificate and
-serves over HTTPS because AudioWorklet and Screen Wake Lock require a secure
-context on the phone's LAN URL. If HTTPS is unavailable, playback still works
-over WebRTC, but may have more receiver buffering and the screen cannot be kept
-awake.
+aiohttp serves the page, the PCM packets over an unreliable RTCDataChannel
+(POST /pcm-offer) or a WebSocket (GET /pcm), and an Opus/WebRTC fallback
+(POST /offer). It makes its own certificate and serves HTTPS, because
+AudioWorklet and Screen Wake Lock require a secure context on the phone. Over
+plain HTTP only the WebRTC fallback works, with more delay.
 
 Usage:
-    python server.py                 # capture the current default output device
-    python server.py --list-devices  # show capturable loopback devices
-    python server.py --device 21     # capture a specific loopback device
+    python server.py                 # capture the default output, and follow it
+    python server.py --list-devices  # show the output devices
+    python server.py --device 1      # always capture this one
     python server.py --port 9000     # serve on port 9000 (default 8080)
+    python server.py --normal-engine # if the PC's own sound crackles while streaming
 """
 
 import argparse
 import asyncio
+import contextvars
 import fractions
+import json
 import logging
+import re
 import socket
 import ssl
-import threading
+import struct
+import sys
 import time
+from collections import deque
 from pathlib import Path
+from typing import Callable
 
-import pyaudiowpatch as pyaudio
-from aiohttp import WSCloseCode, web
-from aiortc import MediaStreamTrack, RTCPeerConnection, RTCSessionDescription
+import aioice.ice
+import ifaddr
+from aiohttp import WSCloseCode, WSMsgType, web
+from aiortc import (
+    MediaStreamTrack,
+    RTCConfiguration,
+    RTCPeerConnection,
+    RTCSessionDescription,
+)
 from aiortc.mediastreams import MediaStreamError
 from av import AudioFrame
+
+from wasapi_loopback import CHANNELS, FRAME_BYTES, RATE, LoopbackStream, describe_device, list_devices
 
 ROOT = Path(__file__).parent
 DEFAULT_PORT = 8080
 
-# Capture block size. 20 ms matches aiortc's Opus packet time (ptime), which is
-# hard-coded to 20 ms in aiortc (aiortc.codecs.opus, 960 samples @ 48 kHz).
+# One wire packet: a 16-byte header, then interleaved s16le samples.
+#   float64  position of its first sample in the stream, counted in frames
+#   float64  when that sample was captured, in ms of this PC's clock (pc_clock_ms)
+# A packet is what Windows hands over at once (2.7 ms on a typical driver), cut to
+# at most 5 ms. That is 976 bytes, which fits one WiFi packet: a 20 ms chunk in
+# four pieces was lost whole with any one of them.
+MAX_PACKET_FRAMES = RATE * 5 // 1000
+BYTES_PER_MS = RATE * FRAME_BYTES // 1000
+PACKET_HEADER = struct.Struct("<dd")
+PCM_CONFIG = {
+    "type": "config",
+    "format": "s16le",
+    "sampleRate": RATE,
+    "channels": CHANNELS,
+    "headerBytes": PACKET_HEADER.size,
+}
+
+# The WebRTC fallback works in 20 ms frames: aiortc's Opus packet time.
 CHUNK_MS = 20
 CHUNK_S = CHUNK_MS / 1000
+CHUNK_FRAMES = RATE * CHUNK_MS // 1000
 
 log = logging.getLogger("airpods-bridge")
+
+
+def pc_clock_ms() -> float:
+    return time.perf_counter() * 1000
 
 
 # --------------------------------------------------------------------------- #
 # Audio capture
 # --------------------------------------------------------------------------- #
-def _boost_capture_thread_priority() -> None:
-    """THREAD_PRIORITY_TIME_CRITICAL for the capture thread: the 20 ms reads
-    must keep their cadence even under heavy CPU load (a game running is the
-    typical use case for this program)."""
-    try:
-        import ctypes
-
-        kernel32 = ctypes.windll.kernel32
-        kernel32.SetThreadPriority(kernel32.GetCurrentThread(), 15)
-    except Exception:
-        pass
-
-
 class LoopbackCapture:
-    """Captures the PC's rendered output ("what you hear") via WASAPI loopback
-    in a background thread and fans the PCM chunks out to per-connection
-    asyncio queues.
+    """Cuts the captured audio into wire packets and hands each one to every
+    subscriber, on the event loop, the moment it exists.
 
-    LATENCY KNOB (the main one): every subscriber queue has depth 1, and when
-    a new chunk arrives while the previous one is still unread, the stale
-    chunk is DROPPED instead of queued. Audio can therefore never pile up
-    between capture and the Opus encoder — a slow consumer costs a glitch,
-    never growing delay.
+    There is deliberately no queue here. The player on the phone knows the
+    network's jitter and decides what is too late; a queue on this side could
+    only add delay, or throw away sound the phone still had time to play.
+
+    Nothing is captured while nobody listens, so an idle server uses no CPU
+    and does not keep the PC awake.
     """
 
-    def __init__(self, loop: asyncio.AbstractEventLoop, device_index: int | None = None):
+    def __init__(
+        self, loop: asyncio.AbstractEventLoop, device_id: str | None = None, fast: bool = True
+    ):
         self._loop = loop
-        self._pa = pyaudio.PyAudio()
-        self.device = self._pick_device(device_index)
-        self.rate = int(self.device["defaultSampleRate"])
-        # Opus is mono/stereo only; take the first 2 channels of >2ch devices.
-        self.channels = min(int(self.device["maxInputChannels"]), 2)
-        self.samples_per_chunk = self.rate * CHUNK_MS // 1000
-        self._subscribers: set[asyncio.Queue] = set()
-        self._sub_lock = threading.Lock()
-        self._running = False
-        self._stream = None
-        self._thread: threading.Thread | None = None
+        self._device_id = device_id
+        self._fast = fast
+        self._subscribers: set[Callable[[bytes], None]] = set()
+        self._stream: LoopbackStream | None = None
+        self._frame = 0
 
-    def _pick_device(self, device_index: int | None) -> dict:
-        if device_index is not None:
-            device = self._pa.get_device_info_by_index(device_index)
-            if not device.get("isLoopbackDevice"):
-                raise SystemExit(
-                    f"Device {device_index} ({device['name']!r}) is not a loopback "
-                    f"device. Run with --list-devices to see valid choices."
-                )
-            return device
-        try:
-            # Loopback mirror of whatever Windows currently uses as default output.
-            return self._pa.get_default_wasapi_loopback()
-        except (OSError, LookupError) as exc:
-            raise SystemExit(
-                "Could not find a default WASAPI loopback device. Make sure a "
-                "playback device is enabled in Windows, or pick one explicitly "
-                f"with --device (see --list-devices). Original error: {exc}"
+    def _on_packet(self, pcm: bytes, arrived: float, lost: float) -> None:
+        """Runs on the capture thread."""
+        frames = len(pcm) // FRAME_BYTES
+        started = arrived - frames / RATE
+        # Sound that never came (device switch, held-up thread) still took time.
+        # Skipping its positions keeps the stream equal to real time.
+        self._frame += round(lost * RATE)
+
+        packets = []
+        for offset in range(0, frames, MAX_PACKET_FRAMES):
+            header = PACKET_HEADER.pack(self._frame + offset, (started + offset / RATE) * 1000)
+            packets.append(
+                header + pcm[offset * FRAME_BYTES:(offset + MAX_PACKET_FRAMES) * FRAME_BYTES]
             )
+        self._frame += frames
+        try:
+            self._loop.call_soon_threadsafe(self._deliver, packets)
+        except RuntimeError:
+            pass  # the event loop closed while we were shutting down
 
-    def start(self) -> None:
-        self._stream = self._pa.open(
-            format=pyaudio.paInt16,  # PortAudio converts the float32 mix to s16 for us
-            channels=self.channels,
-            rate=self.rate,
-            frames_per_buffer=self.samples_per_chunk,
-            input=True,
-            input_device_index=self.device["index"],
-        )
-        self._running = True
-        self._thread = threading.Thread(target=self._run, name="wasapi-capture", daemon=True)
-        self._thread.start()
+    def _deliver(self, packets: list[bytes]) -> None:
+        for subscriber in tuple(self._subscribers):
+            for packet in packets:
+                subscriber(packet)
 
-    def _run(self) -> None:
-        """Blocking read loop; runs in its own thread so the event loop never waits on audio I/O."""
-        _boost_capture_thread_priority()
-        while self._running:
-            try:
-                chunk = self._stream.read(self.samples_per_chunk, exception_on_overflow=False)
-            except OSError as exc:
-                # Typically the captured device was removed/changed. Subscribers
-                # keep the connection alive with silence; a restart re-binds.
-                log.error("Capture stream failed (%s). Restart the server if you "
-                          "changed the default output device.", exc)
-                break
-            with self._sub_lock:
-                subscribers = list(self._subscribers)
-            for queue in subscribers:
-                self._loop.call_soon_threadsafe(self._offer_chunk, queue, chunk)
+    def subscribe(self, subscriber: Callable[[bytes], None]) -> None:
+        self._subscribers.add(subscriber)
+        if self._stream is None:
+            self._stream = LoopbackStream(self._on_packet, self._device_id, self._fast)
 
-    @staticmethod
-    def _offer_chunk(queue: asyncio.Queue, chunk: bytes) -> None:
-        # Depth-1, drop-stale delivery (see class docstring — main latency knob).
-        if queue.full():
-            try:
-                queue.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
-        queue.put_nowait(chunk)
-
-    def subscribe(self) -> asyncio.Queue:
-        queue: asyncio.Queue = asyncio.Queue(maxsize=1)
-        with self._sub_lock:
-            self._subscribers.add(queue)
-        return queue
-
-    def unsubscribe(self, queue: asyncio.Queue) -> None:
-        with self._sub_lock:
-            self._subscribers.discard(queue)
+    def unsubscribe(self, subscriber: Callable[[bytes], None]) -> None:
+        self._subscribers.discard(subscriber)
+        if not self._subscribers:
+            self.stop()
 
     def stop(self) -> None:
-        self._running = False
-        if self._thread:
-            self._thread.join(timeout=1)
-        if self._stream:
-            self._stream.stop_stream()
-            self._stream.close()
-        self._pa.terminate()
+        stream, self._stream = self._stream, None
+        if stream:
+            stream.close()
 
 
 class LoopbackAudioTrack(MediaStreamTrack):
     """aiortc audio source that yields the captured system audio as PCM
-    AudioFrames; aiortc's sender encodes them to Opus (resampling to 48 kHz
-    stereo internally only if the device isn't already 48 kHz stereo — no
-    extra buffering is added on our side)."""
+    AudioFrames; aiortc's sender encodes them to Opus."""
 
     kind = "audio"
 
@@ -189,11 +166,23 @@ class LoopbackAudioTrack(MediaStreamTrack):
     def __init__(self, capture: LoopbackCapture):
         super().__init__()
         self._capture = capture
-        self._queue = capture.subscribe()
-        self._layout = "stereo" if capture.channels == 2 else "mono"
-        self._silence = bytes(capture.samples_per_chunk * capture.channels * 2)
+        # Depth 1, replacing a chunk nobody took yet: audio never piles up here.
+        self._queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=1)
+        self._partial = bytearray()
+        self._silence = bytes(CHUNK_FRAMES * FRAME_BYTES)
         self._pts = 0
         self._start: float | None = None  # wall-clock instant where pts == 0
+        capture.subscribe(self._on_packet)
+
+    def _on_packet(self, packet: bytes) -> None:
+        self._partial += packet[PACKET_HEADER.size:]
+        if len(self._partial) < len(self._silence):
+            return
+        chunk = bytes(self._partial[:len(self._silence)])
+        del self._partial[:len(self._silence)]
+        if self._queue.full():
+            self._queue.get_nowait()
+        self._queue.put_nowait(chunk)
 
     async def recv(self) -> AudioFrame:
         """One 20 ms frame per call, on a hybrid schedule.
@@ -220,13 +209,10 @@ class LoopbackAudioTrack(MediaStreamTrack):
         if self.readyState != "live":
             raise MediaStreamError
 
-        n = self._capture.samples_per_chunk
-        rate = self._capture.rate
-
         now = time.monotonic()
-        due = now if self._start is None else self._start + self._pts / rate
+        due = now if self._start is None else self._start + self._pts / RATE
         if self._start is None or now - due > self.REANCHOR_CHUNKS * CHUNK_S:
-            self._start = now - self._pts / rate
+            self._start = now - self._pts / RATE
             due = now
 
         try:
@@ -235,97 +221,147 @@ class LoopbackAudioTrack(MediaStreamTrack):
         except asyncio.TimeoutError:
             pcm = self._silence  # genuinely nothing rendering: silence, on schedule
 
-        frame = AudioFrame(format="s16", layout=self._layout, samples=n)
+        frame = AudioFrame(format="s16", layout="stereo", samples=CHUNK_FRAMES)
         frame.planes[0].update(pcm)
-        frame.sample_rate = rate
+        frame.sample_rate = RATE
         frame.pts = self._pts
-        frame.time_base = fractions.Fraction(1, rate)
-        self._pts += n
+        frame.time_base = fractions.Fraction(1, RATE)
+        self._pts += CHUNK_FRAMES
         return frame
 
     def stop(self) -> None:
-        self._capture.unsubscribe(self._queue)
+        self._capture.unsubscribe(self._on_packet)
         super().stop()
 
 
 # --------------------------------------------------------------------------- #
 # HTTP: static page + signaling
 # --------------------------------------------------------------------------- #
+def _static(name: str) -> web.FileResponse:
+    # no-cache = "ask me first": a phone must never run last month's player.
+    return web.FileResponse(ROOT / name, headers={"Cache-Control": "no-cache"})
+
+
 async def index(request: web.Request) -> web.FileResponse:
-    return web.FileResponse(ROOT / "index.html")
+    return _static("index.html")
 
 
 async def pcm_player_worklet(request: web.Request) -> web.FileResponse:
-    """Serve the AudioWorklet as a module from the app's own origin."""
-    return web.FileResponse(ROOT / "pcm-player-worklet.js")
+    return _static("pcm-player-worklet.js")
 
 
-async def _watch_websocket_close(ws: web.WebSocketResponse) -> None:
-    """Consume control frames so a quiet capture still notices disconnects."""
-    async for _message in ws:
-        pass
+def _pong(text: str) -> str | None:
+    """Answer a client's ping with our clock, so it can work out the real delay."""
+    try:
+        sent_at = json.loads(text)["ping"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return json.dumps({"pong": sent_at, "now": pc_clock_ms()})
 
 
 async def pcm(request: web.Request) -> web.WebSocketResponse:
-    """Stream fresh, headerless s16le capture chunks over a bounded WebSocket.
+    """The packets over a WebSocket, for browsers without a data channel.
 
-    The capture subscription itself is the only audio queue. It has depth one
-    and replaces stale data, so a slow network client can glitch but can never
-    build an ever-growing delay.
-    """
+    TCP delivers everything in order, so waiting data must stay small or it all
+    arrives late: at most 40 ms here and small socket buffers below."""
     capture: LoopbackCapture = request.app["capture"]
-    ws = web.WebSocketResponse()
+    ws = web.WebSocketResponse(compress=False, writer_limit=1024)
     await ws.prepare(request)
+    request.transport.set_write_buffer_limits(high=4096)
+    raw_socket = request.transport.get_extra_info("socket")
+    if raw_socket is not None:
+        raw_socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
 
-    queue = capture.subscribe()
+    waiting: deque[bytes] = deque()
+    wake = asyncio.Event()
+
+    def on_packet(packet: bytes) -> None:
+        waiting.append(packet)
+        while len(waiting) * len(packet) > 40 * BYTES_PER_MS:
+            waiting.popleft()
+        wake.set()
+
+    async def send_audio() -> None:
+        while True:
+            await wake.wait()
+            wake.clear()
+            while waiting:
+                await ws.send_bytes(waiting.popleft())
+
     request.app["websockets"].add(ws)
-    close_watcher = asyncio.create_task(_watch_websocket_close(ws))
-    chunk_waiter: asyncio.Task | None = None
-    log.info("New PCM client (%d active)", len(request.app["websockets"]))
+    log.info("New WebSocket client (%d active)", len(request.app["websockets"]))
+    sender = None
     try:
-        await ws.send_json(
-            {
-                "type": "config",
-                "format": "s16le",
-                "sampleRate": capture.rate,
-                "channels": capture.channels,
-                "chunkMs": CHUNK_MS,
-            }
-        )
-
-        while not ws.closed:
-            chunk_waiter = asyncio.create_task(queue.get())
-            try:
-                done, _pending = await asyncio.wait(
-                    (chunk_waiter, close_watcher),
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-            finally:
-                if not chunk_waiter.done():
-                    chunk_waiter.cancel()
-                    await asyncio.gather(chunk_waiter, return_exceptions=True)
-            if close_watcher in done:
-                break
-
-            # Awaiting the send before reading the queue again is deliberate:
-            # LoopbackCapture keeps replacing its sole queued chunk while a
-            # slow send is in progress, so the next chunk is always fresh.
-            await ws.send_bytes(chunk_waiter.result())
+        await ws.send_json(PCM_CONFIG)
+        capture.subscribe(on_packet)
+        sender = asyncio.create_task(send_audio())
+        async for message in ws:
+            if message.type == WSMsgType.TEXT and (answer := _pong(message.data)):
+                await ws.send_str(answer)
     except (ConnectionError, RuntimeError):
-        # Normal when a phone disappears or application shutdown closes the
-        # socket while a send is in progress.
-        log.debug("PCM client disconnected during send", exc_info=True)
+        log.debug("WebSocket client disconnected during send", exc_info=True)
     finally:
-        capture.unsubscribe(queue)
+        capture.unsubscribe(on_packet)
         request.app["websockets"].discard(ws)
-        if not close_watcher.done():
-            close_watcher.cancel()
-        await asyncio.gather(close_watcher, return_exceptions=True)
+        if sender:
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
         if not ws.closed:
             await ws.close()
-        log.info("PCM client closed (%d active)", len(request.app["websockets"]))
-
+        log.info("WebSocket client closed (%d active)", len(request.app["websockets"]))
     return ws
+
+
+# --------------------------------------------------------------------------- #
+# WebRTC: data channel PCM and the Opus fallback
+# --------------------------------------------------------------------------- #
+# Which address this PC should be reached at, per connection being set up.
+_ice_address: contextvars.ContextVar[str | None] = contextvars.ContextVar("ice", default=None)
+_all_ice_addresses = aioice.ice.get_host_addresses
+
+
+def _ice_addresses(use_ipv4: bool, use_ipv6: bool) -> list[str]:
+    address = _ice_address.get()
+    return [address] if address else _all_ice_addresses(use_ipv4, use_ipv6)
+
+
+aioice.ice.get_host_addresses = _ice_addresses
+
+
+async def _read_offer(request: web.Request) -> RTCSessionDescription:
+    """The client's offer, narrowed to the network path already known to work:
+    the one this very request came in on. Otherwise VPN and virtual adapters are
+    tried too, and each hidden ".local" phone address costs a lookup of up to 1 s."""
+    params = await request.json()
+    sdp = params["sdp"]
+    local = request.transport.get_extra_info("sockname")
+    if local and request.remote and "." in local[0] and not local[0].startswith("127."):
+        _ice_address.set(local[0])
+        sdp = re.sub(r"[0-9a-fA-F-]{36}\.local", request.remote, sdp)
+    return RTCSessionDescription(sdp=sdp, type=params["type"])
+
+
+def _new_peer(app: web.Application) -> RTCPeerConnection:
+    # No STUN server: aiortc's default would ask Google for our public address.
+    pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+    app["pcs"].add(pc)
+    return pc
+
+
+# aiortc's congestion window starts at 3600 bytes and stays near 4800, so audio
+# waits for acknowledgements as soon as the round trip exceeds 25 ms, and falls
+# to one packet per round trip after an outage. Our stream is a constant
+# 1.6 Mbit/s on a private LAN: there is nothing to back off from. aiortc drops
+# unacknowledged packets after about 1 s (200 KB), so this is never reached.
+SCTP_WINDOW_BYTES = 256 * 1024
+# Only an unreachable phone fills this. More would arrive too late to play.
+MAX_BUFFERED_BYTES = 60 * BYTES_PER_MS
+
+
+def _hold_window_open(pc: RTCPeerConnection) -> None:
+    # Private field of the pinned aiortc 1.14.0; losses and timeouts shrink it.
+    if pc.sctp._cwnd < SCTP_WINDOW_BYTES:
+        pc.sctp._cwnd = SCTP_WINDOW_BYTES
 
 
 def _track_pcm_task(
@@ -369,195 +405,89 @@ async def _close_pcm_peer_after_remote_grace(
         app["pcs"].discard(pc)
 
 
-async def _stream_pcm_data_channel(
-    app: web.Application,
-    pc: RTCPeerConnection,
-    channel,
-) -> None:
-    """Send fresh PCM over a partially reliable RTCDataChannel.
-
-    The capture queue is depth one, and ``bufferedAmount`` is checked before
-    every synchronous ``send``.  A congested SCTP association therefore loses
-    current audio rather than accumulating audio which would be played late.
-    """
+async def _stream_pcm_data_channel(app: web.Application, pc: RTCPeerConnection, channel) -> None:
+    """Send every packet straight into the data channel until it closes."""
     capture: LoopbackCapture = app["capture"]
-    queue = capture.subscribe()
     closed = asyncio.Event()
-    opened = asyncio.Event()
-    chunk_waiter: asyncio.Task | None = None
-    close_waiter = asyncio.create_task(closed.wait())
-    chunk_bytes = capture.samples_per_chunk * capture.channels * 2
-    # Permit at most two capture chunks in aiortc's SCTP send queue. The client
-    # has its own bounded playout buffer; adding a larger server queue would
-    # only turn Wi-Fi congestion into audible latency.
-    max_buffered_bytes = chunk_bytes * 2
-    dropped = 0
-    sent = 0
-    last_drop_log = 0.0
-    remote_channel_closed = False
+    sent = dropped = 0
 
-    @channel.on("open")
-    def on_open() -> None:
-        opened.set()
+    def on_packet(packet: bytes) -> None:
+        nonlocal sent, dropped
+        if channel.readyState != "open":
+            return
+        if channel.bufferedAmount > MAX_BUFFERED_BYTES:
+            dropped += 1
+            return
+        _hold_window_open(pc)
+        channel.send(packet)
+        sent += 1
+
+    @channel.on("message")
+    def on_message(message) -> None:
+        if isinstance(message, str) and channel.readyState == "open" and (answer := _pong(message)):
+            channel.send(answer)
 
     @channel.on("close")
     def on_close() -> None:
         closed.set()
 
-    if channel.readyState == "open":
-        opened.set()
-    elif channel.readyState == "closed":
-        closed.set()
-
+    remote_closed = False
     try:
-        open_waiter = asyncio.create_task(opened.wait())
-        try:
-            done, _pending = await asyncio.wait(
-                (open_waiter, close_waiter), return_when=asyncio.FIRST_COMPLETED
-            )
-        finally:
-            if not open_waiter.done():
-                open_waiter.cancel()
-                await asyncio.gather(open_waiter, return_exceptions=True)
-        if close_waiter in done:
-            remote_channel_closed = True
-            return
-        if channel.readyState != "open":
-            return
-
-        log.info(
-            "PCM data channel open (%d Hz, %d ch, %d ms; send bound %d bytes)",
-            capture.rate,
-            capture.channels,
-            CHUNK_MS,
-            max_buffered_bytes,
-        )
-
-        while channel.readyState == "open" and not closed.is_set():
-            chunk_waiter = asyncio.create_task(queue.get())
-            try:
-                done, _pending = await asyncio.wait(
-                    (chunk_waiter, close_waiter), return_when=asyncio.FIRST_COMPLETED
-                )
-            finally:
-                if not chunk_waiter.done():
-                    chunk_waiter.cancel()
-                    await asyncio.gather(chunk_waiter, return_exceptions=True)
-            if close_waiter in done:
-                remote_channel_closed = True
-                break
-
-            chunk = chunk_waiter.result()
-            if channel.bufferedAmount + len(chunk) > max_buffered_bytes:
-                dropped += 1
-                now = time.monotonic()
-                if now - last_drop_log >= 1.0:
-                    log.warning(
-                        "PCM data channel congested: dropping fresh chunks "
-                        "(buffered=%d bytes, dropped=%d)",
-                        channel.bufferedAmount,
-                        dropped,
-                    )
-                    last_drop_log = now
-                continue
-            channel.send(chunk)
-            sent += 1
-    except asyncio.CancelledError:
-        raise
-    except (ConnectionError, RuntimeError):
-        log.debug("PCM data channel disconnected during send", exc_info=True)
+        # aiortc announces a remote channel only once it is open.
+        if channel.readyState == "open":
+            log.info("Data channel open")
+            capture.subscribe(on_packet)
+            await closed.wait()
+            remote_closed = True
     finally:
-        capture.unsubscribe(queue)
-        if chunk_waiter is not None and not chunk_waiter.done():
-            chunk_waiter.cancel()
-            await asyncio.gather(chunk_waiter, return_exceptions=True)
-        if not close_waiter.done():
-            close_waiter.cancel()
-        await asyncio.gather(close_waiter, return_exceptions=True)
-        if remote_channel_closed:
-            cleanup_task = asyncio.create_task(
-                _close_pcm_peer_after_remote_grace(app, pc),
-                name="pcm-peer-delayed-cleanup",
-            )
-            _track_pcm_task(app, cleanup_task, "Delayed PCM peer cleanup")
+        capture.unsubscribe(on_packet)
+        if remote_closed:
+            cleanup = asyncio.create_task(_close_pcm_peer_after_remote_grace(app, pc))
+            _track_pcm_task(app, cleanup, "Delayed PCM peer cleanup")
         else:
-            if channel.readyState != "closed":
-                channel.close()
             if pc.connectionState != "closed":
                 await pc.close()
             app["pcs"].discard(pc)
-        log.info(
-            "PCM data channel closed (sent=%d, congestion-dropped=%d, "
-            "remote=%s, %d peers active)",
-            sent,
-            dropped,
-            remote_channel_closed,
-            len(app["pcs"]),
-        )
+        log.info("Data channel closed (%d packets sent, %d dropped)", sent, dropped)
 
 
 async def pcm_offer(request: web.Request) -> web.Response:
-    """Answer an offer whose browser-created ``pcm`` data channel is
-    unordered and never retransmitted.
-
-    This path carries the same lossless s16le samples as ``GET /pcm`` but uses
-    SCTP partial reliability so a lost Wi-Fi packet cannot block newer audio.
-    ``POST /offer`` remains the independent Opus/RTP fallback.
-    """
-    params = await request.json()
-    remote_offer = RTCSessionDescription(sdp=params["sdp"], type=params["type"])
-
-    pc = RTCPeerConnection()
-    request.app["pcs"].add(pc)
-    log.info("New PCM data peer (%d active)", len(request.app["pcs"]))
+    """Answer an offer for a data channel named ``pcm`` that is unordered and
+    never retransmits, so a lost packet cannot hold back newer sound."""
+    remote_offer = await _read_offer(request)
+    pc = _new_peer(request.app)
+    log.info("New data channel client (%d active)", len(request.app["pcs"]))
 
     @pc.on("datachannel")
     def on_datachannel(channel) -> None:
-        ordered = getattr(channel, "ordered", None)
-        max_retransmits = getattr(channel, "maxRetransmits", None)
-        max_lifetime = getattr(channel, "maxPacketLifeTime", None)
         if (
             channel.label != "pcm"
-            or ordered is not False
-            or max_retransmits != 0
-            or max_lifetime is not None
+            or channel.ordered
+            or channel.maxRetransmits != 0
+            or channel.maxPacketLifeTime is not None
         ):
-            log.warning(
-                "Rejecting invalid PCM data channel: label=%r ordered=%r "
-                "maxRetransmits=%r maxPacketLifeTime=%r",
-                channel.label,
-                ordered,
-                max_retransmits,
-                max_lifetime,
-            )
-            channel.close()
+            log.warning("Rejecting data channel %r: it must be unordered with "
+                        "maxRetransmits 0", channel.label)
 
             async def close_invalid_peer() -> None:
-                try:
-                    await pc.close()
-                finally:
-                    request.app["pcs"].discard(pc)
+                await pc.close()
+                request.app["pcs"].discard(pc)
 
-            _track_pcm_task(
-                request.app,
-                asyncio.create_task(close_invalid_peer()),
-                "Invalid PCM peer cleanup",
-            )
+            _track_pcm_task(request.app, asyncio.create_task(close_invalid_peer()),
+                            "Invalid PCM peer cleanup")
             return
-
-        task = asyncio.create_task(
-            _stream_pcm_data_channel(request.app, pc, channel),
-            name="pcm-data-channel",
+        _track_pcm_task(
+            request.app,
+            asyncio.create_task(_stream_pcm_data_channel(request.app, pc, channel)),
+            "PCM data channel task",
         )
-        _track_pcm_task(request.app, task, "PCM data channel task")
 
     @pc.on("connectionstatechange")
     async def on_state_change() -> None:
-        log.info("PCM data peer connection state: %s", pc.connectionState)
+        log.info("Data channel client: %s", pc.connectionState)
         if pc.connectionState == "failed":
             await pc.close()
-            request.app["pcs"].discard(pc)
-        elif pc.connectionState == "closed":
+        if pc.connectionState == "closed":
             request.app["pcs"].discard(pc)
 
     try:
@@ -567,17 +497,11 @@ async def pcm_offer(request: web.Request) -> web.Response:
             {
                 "sdp": pc.localDescription.sdp,
                 "type": pc.localDescription.type,
-                "config": {
-                    "type": "config",
-                    "format": "s16le",
-                    "sampleRate": request.app["capture"].rate,
-                    "channels": request.app["capture"].channels,
-                    "chunkMs": CHUNK_MS,
-                },
+                "config": PCM_CONFIG,
             }
         )
     except Exception:
-        log.exception("Failed to negotiate PCM data peer")
+        log.exception("Failed to negotiate the data channel")
         await pc.close()
         request.app["pcs"].discard(pc)
         raise
@@ -586,11 +510,8 @@ async def pcm_offer(request: web.Request) -> web.Response:
 async def offer(request: web.Request) -> web.Response:
     """Standard aiortc offer/answer exchange: the phone POSTs its SDP offer
     (candidates included, no trickle) and gets the complete answer back."""
-    params = await request.json()
-    remote_offer = RTCSessionDescription(sdp=params["sdp"], type=params["type"])
-
-    pc = RTCPeerConnection()
-    request.app["pcs"].add(pc)
+    remote_offer = await _read_offer(request)
+    pc = _new_peer(request.app)
     track = LoopbackAudioTrack(request.app["capture"])
     pc.addTrack(track)
     log.info("New peer (%d active)", len(request.app["pcs"]))
@@ -618,7 +539,7 @@ async def offer(request: web.Request) -> web.Response:
 
 
 def tune_windows_scheduling() -> None:
-    """Two OS-level nudges that keep the 20 ms audio schedule honest:
+    """Three nudges that keep the 20 ms audio schedule honest:
 
     - timeBeginPeriod(1): Windows' default ~15.6 ms timer granularity is
       coarser than the scheduler's grace window (sleep overshoot would turn
@@ -630,8 +551,15 @@ def tune_windows_scheduling() -> None:
         import ctypes
 
         ctypes.windll.winmm.timeBeginPeriod(1)
-        kernel32 = ctypes.windll.kernel32
-        kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x00000080)  # HIGH_PRIORITY_CLASS
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        # Without these types the handle loses its upper half and the call fails.
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        if not kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x80):  # HIGH_PRIORITY_CLASS
+            log.warning("Could not raise the process priority (error %d)", ctypes.get_last_error())
+        # A busy Python thread may hold up the capture thread this long. The
+        # default of 5 ms made captured audio up to 15 ms late.
+        sys.setswitchinterval(0.0005)
     except Exception:  # non-Windows or restricted environment
         log.warning("Could not tune OS scheduling; audio pacing may be coarser.")
 
@@ -649,16 +577,22 @@ def get_lan_ip() -> str:
         probe.close()
 
 
+# Adapters a phone on the WiFi can never reach this PC through.
+VIRTUAL_ADAPTERS = ("vpn", "nord", "wireguard", "wintun", "tap-", "tailscale", "zerotier",
+                    "hyper-v", "virtualbox", "vmware", "loopback", "bluetooth")
+
+
 def get_all_ipv4() -> list[str]:
-    """All local IPv4 addresses — on multi-adapter machines (VPN, WSL, WiFi)
-    the auto-detected primary IP may not be on the phone's network, so the
-    banner offers the alternatives too."""
-    try:
-        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
-        ips = {info[4][0] for info in infos}
-    except OSError:
-        ips = set()
-    return sorted(ip for ip in ips if not ip.startswith("127."))
+    """This PC's IPv4 addresses, the one the phone most likely needs first. A
+    connected VPN takes over the default route, so real adapters go before it."""
+    default = get_lan_ip()
+    ranked = []
+    for adapter in ifaddr.get_adapters():
+        virtual = any(word in adapter.nice_name.lower() for word in VIRTUAL_ADAPTERS)
+        for ip in adapter.ips:
+            if isinstance(ip.ip, str) and not ip.ip.startswith(("127.", "169.254.")):
+                ranked.append((virtual, ip.ip != default, ip.ip))
+    return [ip for _virtual, _other, ip in sorted(ranked)] or [default]
 
 
 def ensure_self_signed_cert() -> tuple[Path, Path] | None:
@@ -719,12 +653,9 @@ def ensure_self_signed_cert() -> tuple[Path, Path] | None:
 # --------------------------------------------------------------------------- #
 # Lifecycle
 # --------------------------------------------------------------------------- #
-def make_on_startup(device_index: int | None):
+def make_on_startup(device_id: str | None, fast: bool):
     async def on_startup(app: web.Application) -> None:
-        loop = asyncio.get_running_loop()
-        capture = LoopbackCapture(loop, device_index)
-        capture.start()
-        app["capture"] = capture
+        app["capture"] = LoopbackCapture(asyncio.get_running_loop(), device_id, fast)
 
     return on_startup
 
@@ -749,14 +680,11 @@ async def on_shutdown(app: web.Application) -> None:
         app["capture"].stop()
 
 
-def print_banner(app: web.Application, port: int, scheme: str) -> None:
-    capture = app["capture"]
-    primary = get_lan_ip()
-    others = [ip for ip in get_all_ipv4() if ip != primary]
+def print_banner(device_name: str, port: int, scheme: str) -> None:
+    primary, *others = get_all_ipv4()
     print()
     print("=" * 66)
-    print(f"  PC audio  : [{capture.device['index']}] {capture.device['name']}")
-    print(f"              {capture.rate} Hz, {capture.channels} ch, {CHUNK_MS} ms chunks")
+    print(f"  PC audio  : {device_name}")
     print("-" * 66)
     print("  Open in Safari on your iPhone, then tap Start:")
     print(f"      {scheme}://{primary}:{port}")
@@ -776,7 +704,7 @@ def print_banner(app: web.Application, port: int, scheme: str) -> None:
     print(flush=True)
 
 
-async def run_servers(app: web.Application, port: int, force_http: bool = False) -> None:
+async def run_servers(app: web.Application, port: int, device_name: str, force_http: bool = False) -> None:
     """Serve the app on one port, using self-signed HTTPS by default.
 
     HTTPS provides the secure context that AudioWorklet PCM and Screen Wake
@@ -785,7 +713,7 @@ async def run_servers(app: web.Application, port: int, force_http: bool = False)
     have more receiver buffering; wake lock is also unavailable.
     """
     runner = web.AppRunner(app, access_log=None)
-    await runner.setup()  # fires on_startup -> creates the capture stream
+    await runner.setup()  # fires on_startup
 
     scheme = "http"
     ssl_ctx = None
@@ -801,27 +729,31 @@ async def run_servers(app: web.Application, port: int, force_http: bool = False)
             ssl_ctx = None
 
     await web.TCPSite(runner, "0.0.0.0", port, ssl_context=ssl_ctx).start()
-    print_banner(app, port, scheme)
+    print_banner(device_name, port, scheme)
     try:
-        await asyncio.Event().wait()  # run forever; Ctrl+C cancels this
+        while True:  # until Ctrl+C, which Windows only notices when we wake up
+            await asyncio.sleep(0.5)
     finally:
         await runner.cleanup()  # fires on_shutdown
 
 
-def list_loopback_devices() -> None:
-    pa = pyaudio.PyAudio()
+def print_devices() -> None:
+    default = describe_device()[0]
+    print("Output devices for --device:")
+    for index, (device_id, name) in enumerate(list_devices()):
+        print(f"  [{index}] {name}{'   <- current default' if device_id == default else ''}")
+
+
+def choose_device(index: int | None) -> tuple[str | None, str]:
+    """(device id, name to show). The id is None to follow the default output."""
     try:
-        default = pa.get_default_wasapi_loopback()
-    except (OSError, LookupError):
-        default = None
-    print("Capturable loopback devices for --device (each mirrors one output):")
-    for device in pa.get_loopback_device_info_generator():
-        marker = "   <- current default output" if default and device["index"] == default["index"] else ""
-        print(
-            f"  [{device['index']:3d}] {device['name']}  "
-            f"({int(device['defaultSampleRate'])} Hz, {device['maxInputChannels']} ch){marker}"
-        )
-    pa.terminate()
+        if index is None:
+            return None, f"{describe_device()[1]} (follows your default output)"
+        return list_devices()[index]
+    except IndexError:
+        raise SystemExit(f"There is no device {index}. See --list-devices.")
+    except OSError as error:
+        raise SystemExit(f"Windows has no usable output device. Enable one first. ({error})")
 
 
 def main() -> None:
@@ -831,8 +763,11 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT,
                         help=f"port to serve on (HTTPS if a cert is available; default {DEFAULT_PORT})")
     parser.add_argument("--device", type=int, default=None,
-                        help="loopback device index to capture (default: mirror of the default output)")
-    parser.add_argument("--list-devices", action="store_true", help="list capturable loopback devices and exit")
+                        help="output device to capture, see --list-devices (default: follow the default output)")
+    parser.add_argument("--list-devices", action="store_true", help="list output devices and exit")
+    parser.add_argument("--normal-engine", action="store_true",
+                        help="keep Windows' audio engine at its usual 10 ms: adds a few ms of delay, "
+                             "for a PC whose own sound crackles while streaming")
     parser.add_argument("--http", action="store_true",
                         help="serve plain HTTP instead of HTTPS (on a phone LAN URL this disables "
                              "AudioWorklet PCM and screen wake-lock, so playback uses WebRTC fallback)")
@@ -841,9 +776,10 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
     if args.list_devices:
-        list_loopback_devices()
+        print_devices()
         return
 
+    device_id, device_name = choose_device(args.device)
     tune_windows_scheduling()
     app = web.Application()
     app["pcs"] = set()
@@ -854,10 +790,13 @@ def main() -> None:
     app.router.add_get("/pcm", pcm)
     app.router.add_post("/pcm-offer", pcm_offer)
     app.router.add_post("/offer", offer)
-    app.on_startup.append(make_on_startup(args.device))
+    app.on_startup.append(make_on_startup(device_id, not args.normal_engine))
     app.on_shutdown.append(on_shutdown)
+    # Windows' default loop never reports a UDP socket as closed when a send was
+    # under way, so a phone that lost its WiFi would stay "connected" for good.
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     try:
-        asyncio.run(run_servers(app, args.port, args.http))
+        asyncio.run(run_servers(app, args.port, device_name, args.http))
     except KeyboardInterrupt:
         pass
 

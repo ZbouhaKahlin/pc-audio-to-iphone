@@ -8,7 +8,7 @@ echo ============================================
 echo.
 
 rem Resolve a Python launcher for first-run venv creation. Prefer 3.12: the
-rem pinned wheels (av, PyAudioWPatch) only ship for 3.12, so a machine whose
+rem pinned versions are tested on 3.12, so a machine whose
 rem default "python" is newer (3.13/3.14) would fail to install. Order:
 rem   py -3.12  ->  python (whatever is on PATH)  ->  py -3
 set "PYEXE="
