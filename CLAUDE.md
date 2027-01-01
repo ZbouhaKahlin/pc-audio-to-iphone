@@ -30,6 +30,8 @@ WASAPI loopback (ctypes) ───────────┼ fallback 1: /pcm W
   (`--port`, 8080), normally HTTPS with an auto self-signed certificate.
 - `qr.py` — the address as a QR code in the console. Our own, because `start.cmd` used
   to install packages only once: a new one would have broken every existing copy.
+- `autostart.py` — `--autostart on|off`: a shortcut in the user's Startup folder, which
+  starts us with the hidden `--after-sign-in` (waits for network and sound).
 - `index.html` — the receiver page: transports and their fallback order, the
   audio output and its repair, the measured delay.
 - `pcm-player-worklet.js` — the adaptive player: learns the WiFi's jitter, plays

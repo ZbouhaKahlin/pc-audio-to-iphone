@@ -16,6 +16,7 @@ Usage:
     python server.py --port 9000     # serve on port 9000 (default 8080)
     python server.py --normal-engine # if the PC's own sound crackles while streaming
     python server.py --private       # only who has the link of this PC can listen
+    python server.py --autostart on  # start together with Windows from now on, or: off
 """
 
 import argparse
@@ -31,6 +32,7 @@ import secrets
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import time
 from collections import deque
@@ -50,6 +52,7 @@ from aiortc import (
 from aiortc.mediastreams import MediaStreamError
 from av import AudioFrame
 
+import autostart
 import qr
 from wasapi_loopback import CHANNELS, FRAME_BYTES, RATE, LoopbackStream, describe_device, list_devices
 from windows_queue import set_queue
@@ -59,6 +62,7 @@ KEY_FILE = ROOT / ".link-key"
 KEY_COOKIE = "airpods-bridge-key"  # cookies are shared by all ports of this PC
 DEFAULT_PORT = 8080
 NOBODY_CAME_S = 60  # then say what usually keeps a phone away
+NOT_READY_S = 180  # right after signing in, network and sound may take this long
 
 # One wire packet: a 20-byte header, then interleaved s16le samples.
 #   float64  position of its first new sample in the stream, counted in frames
@@ -906,6 +910,41 @@ def check_port(port: int) -> None:
                 f"use that one, or close it. To run a second one, add --port {port + 1}.")
 
 
+def set_autostart(on: bool, arguments: list[str]) -> None:
+    if not on:
+        print("It no longer starts with Windows." if autostart.turn_off()
+              else "It did not start with Windows, so nothing changed.")
+        return
+    place = autostart.turn_on(
+        ROOT / "start.cmd", subprocess.list2cmdline([*arguments, "--after-sign-in"]))
+    print("From now on it starts with Windows, in a minimized window in the taskbar.")
+    print(f"To undo that: start.cmd --autostart off   (or delete {place})")
+    print("Do not move this folder, or turn it on again afterwards.")
+    if "--private" not in arguments:
+        print("Anybody in your network can then listen at any time. To allow only who has the")
+        print("link: start.cmd --autostart on --private")
+
+
+def wait_until_ready() -> None:
+    """Windows starts us before the WiFi is connected and sometimes before the sound is up."""
+    def missing() -> str | None:
+        if all(ip.startswith(("127.", "169.254.", "0.")) for ip in get_all_ipv4()):
+            return "network"
+        try:
+            describe_device()
+        except OSError:
+            return "sound device"
+        return None
+
+    until = time.monotonic() + NOT_READY_S
+    said = None
+    while (what := missing()) and time.monotonic() < until:
+        if what != said:
+            print(f"Waiting for the {what}...", flush=True)
+            said = what
+        time.sleep(1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Stream Windows system audio via low-latency PCM with WebRTC fallback."
@@ -923,6 +962,10 @@ def main() -> None:
                              "AudioWorklet PCM and screen wake-lock, so playback uses WebRTC fallback)")
     parser.add_argument("--private", action="store_true",
                         help="let in only who has this PC's link, which then holds a secret key")
+    parser.add_argument("--autostart", choices=("on", "off"),
+                        help="from now on, start together with Windows with the other options given "
+                             "here (on), or no longer (off)")
+    parser.add_argument("--after-sign-in", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="replace")  # a log file may not know every character
@@ -934,6 +977,15 @@ def main() -> None:
     if args.list_devices:
         print_devices()
         return
+    if args.autostart:
+        rest = [f"--{name}" for name in ("normal-engine", "http", "private")
+                if getattr(args, name.replace("-", "_"))]
+        rest += ["--port", str(args.port)] if args.port != DEFAULT_PORT else []
+        rest += ["--device", str(args.device)] if args.device is not None else []
+        set_autostart(args.autostart == "on", rest)
+        return
+    if args.after_sign_in:
+        wait_until_ready()
 
     check_port(args.port)
     device_id, device_name = choose_device(args.device)

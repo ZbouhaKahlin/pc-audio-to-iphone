@@ -39,6 +39,11 @@ so the PC needs none.
 Next time, only steps 2 to 4. **Playing a game? Start this before the game**, so
 that the game's sound is faster too.
 
+**Want it always ready?** Open a command window in the folder and run
+`start.cmd --autostart on`. It then starts with Windows, minimized, and does nothing
+until a phone connects. `start.cmd --autostart off` ends that. Add `--private` if not
+everybody in your network may listen.
+
 **You need:** Windows 10 or 11 (tested on Windows 10), and the PC and the phone in
 the same home network. The PC may be on a network cable.
 
