@@ -4,7 +4,9 @@
 // The test signal is a ramp whose value says when it was captured, so the delay
 // is read from the sound itself. A second run with a sine looks for clicks.
 import fs from "node:fs";
+import os from "node:os";
 import vm from "node:vm";
+import { Worker, isMainThread, parentPort } from "node:worker_threads";
 
 const RATE = 48000;
 const SECONDS = 30;
@@ -160,22 +162,23 @@ function play({
   };
 }
 
-let failed = false;
-function check(name, options, limits) {
+function judge(name, options, limits) {
   const result = play(options);
   const problems = Object.entries(limits)
     .filter(([key, limit]) => !(result[key] <= limit))
     .map(([key, limit]) => `${key} ${result[key]} is over ${limit}`);
-  failed ||= problems.length > 0;
   const shown = options.sine
     ? `largest step ${result.largestStep.toFixed(3)}, stuck ${result.stuck.toFixed(0)} ms`
     : `delay ${result.delay.toFixed(0)} ms, p95 ${result.p95.toFixed(0)} ms`;
-  console.log(
+  const line =
     `${name.padEnd(34)} ${shown} | silence ${result.silencePerMinute.toFixed(0)} ms/min | ` +
     `${result.patchedMs.toFixed(0)} ms patched, ${result.gaps} gaps, ${result.lostPackets} lost, ${result.jumps} jumps | ` +
-    (problems.length ? "FAIL " + problems.join(", ") : "OK"),
-  );
+    (problems.length ? "FAIL " + problems.join(", ") : "OK");
+  return { line, failed: problems.length > 0 };
 }
+
+const checks = [];
+function check(...what) { checks.push(what); }
 
 // Delays count from the first sample of a packet, so 2.7 ms of each is its length.
 check("recorded home WiFi", { net: RECORDED }, { delay: 17, p95: 18, silencePerMinute: 0, patchedMs: 120, gaps: 0 });
@@ -203,4 +206,28 @@ check("sine, typical", { net: TYPICAL, sine: true }, { largestStep: 0.06 });
 check("sine, bad", { net: BAD, sine: true }, { largestStep: 0.06 });
 check("sine, frozen for 200 ms", { net: CALM, sine: true, freezeMs: 200 }, { largestStep: 0.06 });
 check("sine, mode changed while playing", { net: CALM, sine: true, newMode: FEWER_GAPS }, { largestStep: 0.06, silencePerMinute: 0 });
-process.exitCode = failed ? 1 : 0;
+
+// The checks do not depend on each other, so a few run side by side.
+if (isMainThread) {
+  const results = [];
+  let next = 0;
+  let shown = 0;
+  for (let n = 0; n < Math.min(4, os.availableParallelism()); n += 1) {
+    const worker = new Worker(new URL(import.meta.url));
+    const giveWork = () => (next < checks.length ? worker.postMessage(next++) : worker.terminate());
+    worker.on("message", ({ index, ...result }) => {
+      results[index] = result;
+      for (; results[shown]; shown += 1) console.log(results[shown].line);
+      if (result.failed) process.exitCode = 1;
+      giveWork();
+    });
+    giveWork();
+  }
+  process.on("exit", () => {
+    if (shown === checks.length) return;
+    console.log(`only ${shown} of ${checks.length} checks finished -- FAIL`);
+    process.exitCode = 1;
+  });
+} else {
+  parentPort.on("message", (index) => parentPort.postMessage({ index, ...judge(...checks[index]) }));
+}
