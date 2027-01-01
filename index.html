@@ -82,7 +82,7 @@ const FEWER_GAPS = { minTargetMs: 60, maxTargetMs: 150 };
 
 let runId = 0;
 let sessionActive = false;
-let startedAt = 0;
+let lastTap = -Infinity;
 let wakeLock = null;
 let wakeLockRequest = null;
 
@@ -116,18 +116,29 @@ function stopEverything() {
 // replaced by a slower one: usually the WiFi dropped out for a moment, or the PC's
 // program was started again.
 const LOST = "Connection lost. Trying again…";
-let lost = null;                // { since, open, timer } until something plays again
+let lost = null;                // { triedMs, at, open, timer } until something plays again
 
 function reconnect(run, open) {
-  if (!lost) lost = { since: performance.now() };
-  if (performance.now() - lost.since > GIVE_UP_MS) {
+  const now = performance.now();
+  if (!lost) lost = { triedMs: 0, at: now };
+  // Time spent trying, not time on the clock: the phone may have been locked.
+  lost.triedMs += Math.min(now - lost.at, RETRY_MS + SETUP_TIMEOUT_MS);
+  lost.at = now;
+  if (lost.triedMs > GIVE_UP_MS) {
     endSession("The PC did not come back. Tap Start to try again.");
+    releaseOutput();
     return;
   }
   lost.open = () => { if (run === runId) open(run); };
   clearTimeout(lost.timer);
   lost.timer = setTimeout(lost.open, RETRY_MS);
-  setStatus(LOST);
+  showOutputState();
+}
+
+// A new attempt must not hide that the phone wants a tap.
+function showConnecting(text) {
+  if (lost) showOutputState();
+  else setStatus(text);
 }
 
 // --------------------------------------------------------------- wake lock
@@ -210,7 +221,8 @@ function tryAudioSession(type) {
     if (link !== asked) return;
     link.send(JSON.stringify({
       audioSession: audioSession ? audioSession.type : null,
-      reportedMs: output ? (output.context.outputLatency || 0) * 1000 : null,
+      reportedMs: (output.context.outputLatency || 0) * 1000,
+      stuckMs: output.stuckMs,
     }));
   }, 2500);
 }
@@ -279,18 +291,19 @@ function prepareSpare() {
 }
 
 function showOutputState() {
-  if (pc || !link) return;      // the fallback has its own, below
-  const paused = output.context.state !== "running";
+  if (pc || !sessionActive) return;     // the fallback has its own, below
+  const paused = Boolean(output) && output.context.state !== "running";
   const stuck = !paused && needsTapToRepair();
   showButton(paused ? "RESUME" : stuck ? "FIX DELAY" : "STOP");
   if (paused) setStatus("Paused by the phone. Tap Resume.");
   else if (stuck) {
     setStatus("Safari is holding back " + Math.round(output.stuckMs) + " ms. Tap Fix delay.");
-  } else setStatus(link.played ? link.label : lost ? LOST : link.ready ? WAITING : "Connecting…");
+  } else if (lost) setStatus(LOST);
+  else if (link) setStatus(link.played ? link.label : link.ready ? WAITING : "Connecting…");
 }
 
 function needsTapToRepair() {
-  return Boolean(spare && output.repairRefused && output.stuckMs >= STUCK_MS);
+  return Boolean(output && spare && output.repairRefused && output.stuckMs >= STUCK_MS);
 }
 
 // The phone may refuse without saying so, during a call for example. Then the
@@ -459,7 +472,7 @@ function failLink(reason, skipToWebRtc) {
 
 function linkReady() {
   link.ready = true;
-  if (!link.played && !lost) setStatus(WAITING);
+  if (!link.played) showConnecting(WAITING);
 }
 
 function applyConfig(config) {
@@ -473,6 +486,7 @@ function applyConfig(config) {
   link.configured = true;
   streamConfig = config;
   configureOutput(output);
+  configureOutput(incoming);    // a swap may have begun before the PC answered
   return true;
 }
 
@@ -532,7 +546,7 @@ async function openDataChannel(run) {
   if (typeof window.RTCPeerConnection !== "function") return openWebSocket(run);
   const self = openLink(run, "UDP");
   const isCurrent = () => link === self && run === runId;
-  setStatus(lost ? LOST : "Connecting…");
+  showConnecting("Connecting…");
   try {
     const connection = new RTCPeerConnection({ iceServers: [] });
     const channel = connection.createDataChannel("pcm", { ordered: false, maxRetransmits: 0 });
@@ -565,7 +579,7 @@ async function openDataChannel(run) {
 function openWebSocket(run, reason) {
   const self = openLink(run, "TCP");
   const isCurrent = () => link === self && run === runId;
-  setStatus(lost ? LOST : "Connecting over TCP…" + (reason ? " (" + reason + ")" : ""));
+  showConnecting("Connecting over TCP…" + (reason ? " (" + reason + ")" : ""));
   try {
     const url = new URL("/pcm", window.location.href);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -634,7 +648,7 @@ function startWebRtcStats(connection) {
 
 async function startWebRtc(run, reason) {
   if (run !== runId || pc) return;
-  setStatus(lost ? LOST : "Slower fallback, connecting…" + (reason ? " (" + reason + ")" : ""));
+  showConnecting("Slower fallback, connecting…" + (reason ? " (" + reason + ")" : ""));
   let connection = null;
   let worked = false;
   const retryOr = (text) => {
@@ -692,19 +706,28 @@ modeBtn.addEventListener("click", () => {
   }
 });
 
-// While listening: resume after a call, repair a stuck output, or stop. The first
-// two need the tap itself, so nothing may be awaited before resume().
-function pressWhileActive() {
-  if (pc && pc.connectionState === "connected" && player.paused) {
-    player.play().catch(showFallbackState);
-  } else if (link && output.context.state !== "running") resumeOutput();
-  else if (link && needsTapToRepair()) repairOutput();
-  else if (performance.now() - startedAt > 800) stop();     // not a double tap on START
+// A tap does what the button says at that moment, whatever has changed since. START,
+// RESUME and FIX DELAY need the tap itself: nothing may be awaited before resume().
+function press() {
+  const now = performance.now();
+  const doubleTap = now - lastTap < 800;
+  lastTap = now;
+  const label = startBtn.textContent;
+  if (label === "START") start();
+  else if (label === "RESUME") {
+    if (pc) player.play().catch(showFallbackState);
+    else resumeOutput();
+  } else if (label === "FIX DELAY") repairOutput();
+  else if (!doubleTap) stop();
 }
 
 function stop() {
   endSession("Stopped. Tap Start to listen again.");
-  // Let go of the phone's sound output. In Safari the next START gets a fresh one,
+  releaseOutput();
+}
+
+function releaseOutput() {
+  // In Safari the next START gets a fresh one,
   // because an output that was paused may come back with hidden delay.
   if (IS_WEBKIT && spare) {
     destroyOutput(output);
@@ -714,10 +737,8 @@ function stop() {
 }
 
 function start() {
-  if (sessionActive) return pressWhileActive();
   const run = ++runId;
   sessionActive = true;
-  startedAt = performance.now();
   stopEverything();
   showButton("STOP");
   setStatus("Connecting…");
@@ -744,7 +765,7 @@ if (AudioContextClass && window.AudioWorkletNode) {
 }
 
 showMode();
-startBtn.addEventListener("click", start);
+startBtn.addEventListener("click", press);
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
   ensureWakeLock();

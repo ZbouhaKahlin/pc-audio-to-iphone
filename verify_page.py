@@ -3,7 +3,7 @@ Checks the phone's page in a real browser against the real server, with made-up
 sound: no phone, no sound card, and nothing to hear.
 
     pip install playwright        # once; it uses the Edge that Windows already has
-    python verify_page.py              # or only: listening websocket fallback modes access strangers
+    python verify_page.py              # everything, or name some of the groups in main()
 
 What only Safari does (its hidden delay, Bluetooth) still needs an iPhone.
 """
@@ -108,6 +108,7 @@ class Page:
     def __init__(self, browser, url: str, before: str = ""):
         self._context = browser.new_context(ignore_https_errors=True)
         self.page = self._context.new_page()
+        self.page.set_default_timeout(15000)
         self.errors: list[str] = []
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
         # How often each kind of connection was opened.
@@ -126,6 +127,19 @@ class Page:
 
     def button(self) -> str:
         return self.page.inner_text("#start")
+
+    def wait(self, condition: str) -> None:
+        self.page.wait_for_function(condition)
+
+    def shows(self, label: str) -> bool:
+        """Does the big button come to say this?"""
+        try:
+            self.page.wait_for_function("label => startBtn.textContent === label", arg=label, timeout=4000)
+            return True
+        except Exception as error:
+            if "Timeout" not in type(error).__name__:
+                raise
+            return False
 
     def press(self) -> None:
         self.page.click("#start")
@@ -214,6 +228,85 @@ def check_fallback(browser, server: Server) -> None:
     page.close()
 
 
+# In these three, the page's own variables stand in for what only an iPhone would do:
+# pausing the sound for a call, or an output that is stuck.
+IPHONE = """Object.defineProperty(navigator, "vendor", { value: "Apple Computer, Inc." });"""
+TAP_TWICE = """() => { startBtn.click(); return new Promise((done) =>
+    setTimeout(() => { startBtn.click(); done(); }, 200)); }"""
+
+
+def check_double_taps(browser, server: Server) -> None:
+    page = Page(browser, f"https://127.0.0.1:{server.port}/", before=IPHONE)
+    run = page.page.evaluate
+    run(TAP_TWICE)
+    check("a double tap on START plays", page.until(PLAYING), page.status())
+    page.wait("spare")
+    run("output.repairRefused = true; output.stuckMs = 100; window.old = output; showOutputState()")
+    check("stuck: the button says FIX DELAY", page.shows("FIX DELAY"), page.button())
+    run(TAP_TWICE)
+    page.page.wait_for_timeout(1500)
+    check("a double tap on FIX DELAY repairs, and does not stop",
+          run("sessionActive && output !== window.old") and page.until(PLAYING, 3), page.status())
+    run("output.context.suspend()")
+    check("paused by the phone: the button says RESUME", page.shows("RESUME"), page.button())
+    run(TAP_TWICE)
+    check("a double tap on RESUME does not stop",
+          page.shows("STOP") and page.until(PLAYING, 3), page.status())
+    check("double taps: no script errors", not page.errors, page.errors)
+    page.close()
+
+
+def check_paused_while_lost(browser, server: Server) -> None:
+    page = Page(browser, f"https://127.0.0.1:{server.port}/", before=IPHONE)
+    run = page.page.evaluate
+    page.press()
+    page.until(PLAYING)
+    run("output.context.suspend()")
+    page.shows("RESUME")
+    server.stop()
+    page.wait("lost && !link")
+    check("lost while paused: still says RESUME", page.button() == "RESUME", page.button())
+    run("new Promise((done) => { const t = setInterval(() => { if (lost && !link) "
+        "{ clearInterval(t); startBtn.click(); done(); } }, 5); })")
+    page.page.wait_for_timeout(300)
+    check("a tap between two attempts resumes, and does not stop", run("sessionActive"), page.status())
+    if not run("sessionActive"):
+        return
+    run("output.context.suspend()")
+    check("paused while lost: RESUME appears", page.shows("RESUME"), page.button())
+    run("lost.at -= 6 * 60000; lost.since -= 6 * 60000")
+    page.page.wait_for_timeout(2500)
+    check("locked for 6 minutes: does not give up", run("sessionActive"), page.status())
+    server.start()
+    page.wait("link && link.ready")
+    check("back while paused: still asks for the tap",
+          page.shows("RESUME") and page.status().startswith("Paused"), f"{page.button()}, {page.status()}")
+    page.press()
+    check("and then plays", page.until(PLAYING), page.status())
+    check("paused while lost: no script errors", not page.errors, page.errors)
+    page.close()
+
+
+def check_stuck_while_lost(browser, server: Server) -> None:
+    page = Page(browser, f"https://127.0.0.1:{server.port}/", before=IPHONE)
+    run = page.page.evaluate
+    page.press()
+    page.until(PLAYING)
+    page.wait("spare")
+    # The output reports that it is stuck just before the PC has answered.
+    page.page.route("**/pcm-offer", lambda route: (time.sleep(1), route.continue_()))
+    run("window.old = output; failLink('test')")
+    page.wait("link && !link.configured")
+    run("handlePlayerMessage(output, { type: 'output', stallMs: 100, burstMs: 5 })")
+    page.until(PLAYING)
+    page.page.wait_for_timeout(1500)
+    check("a stuck output is replaced during a reconnect too",
+          run("output !== window.old && !incoming") and page.until(PLAYING, 3),
+          run("({ swapped: output !== window.old, pending: Boolean(incoming) })"))
+    check("stuck while lost: no script errors", not page.errors, page.errors)
+    page.close()
+
+
 def check_modes(browser, server: Server) -> None:
     """The switch measure_ear.py uses, with a stand-in for the part only iOS has."""
     import json
@@ -274,9 +367,11 @@ def check_strangers(_browser, server: Server) -> None:
     import http.client
     import ssl
 
-    def status(method: str, path: str, headers: dict, body: str | None = None) -> int:
-        connection = http.client.HTTPSConnection(
-            "127.0.0.1", server.port, timeout=5, context=ssl._create_unverified_context())
+    def status(method: str, path: str, headers: dict, body: str | None = None,
+               plain: int = 0) -> int:
+        connection = http.client.HTTPConnection("127.0.0.1", plain, timeout=5) if plain else (
+            http.client.HTTPSConnection(
+                "127.0.0.1", server.port, timeout=5, context=ssl._create_unverified_context()))
         try:
             connection.request(method, path, body, headers)
             return connection.getresponse().status
@@ -293,12 +388,24 @@ def check_strangers(_browser, server: Server) -> None:
         got = status("POST", "/pcm-offer", {"Origin": origin}, "{}")
         check(f"{name} may not connect", got == 403, got)
 
+    # Without HTTPS, a website could give this PC its own name.
+    http_server = Server(free_port(), "--http")
+    try:
+        for host, wanted in (("evil.test", 403), ("127.0.0.1", 101), ("my-pc", 101), ("my-pc.local", 101)):
+            name = f"{host}:{http_server.port}"
+            got = status("GET", "/pcm", {**upgrade, "Host": name, "Origin": f"http://{name}"},
+                         plain=http_server.port)
+            check(f"--http: as {host} {'refused' if wanted == 403 else 'accepted'}", got == wanted, got)
+    finally:
+        http_server.stop()
+
 
 def main() -> int:
     from playwright.sync_api import sync_playwright
 
     groups = {
         "listening": check_listening, "websocket": check_websocket, "fallback": check_fallback,
+        "taps": check_double_taps, "paused": check_paused_while_lost, "stuck": check_stuck_while_lost,
         "modes": check_modes, "access": check_access, "strangers": check_strangers,
     }
     wanted = sys.argv[1:]
@@ -323,6 +430,8 @@ def main() -> int:
             server = Server(port)
             try:
                 groups[name](browser, server)
+            except Exception as error:
+                check(f"{name}: could finish", False, str(error).splitlines()[0])
             finally:
                 server.stop()
         browser.close()

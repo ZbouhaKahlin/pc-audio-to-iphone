@@ -23,6 +23,7 @@ import asyncio
 import contextvars
 import fractions
 import hmac
+import ipaddress
 import json
 import logging
 import re
@@ -55,6 +56,7 @@ from windows_queue import set_queue
 
 ROOT = Path(__file__).parent
 KEY_FILE = ROOT / ".link-key"
+KEY_COOKIE = "airpods-bridge-key"  # cookies are shared by all ports of this PC
 DEFAULT_PORT = 8080
 NOBODY_CAME_S = 60  # then say what usually keeps a phone away
 
@@ -256,8 +258,8 @@ async def index(request: web.Request) -> web.FileResponse:
     response = _static("index.html")
     if key := request.app["key"]:
         # From here on the phone brings the key along by itself, with every request.
-        response.set_cookie("key", key, max_age=400 * 86400, httponly=True,
-                            samesite="Strict", secure=request.secure)
+        response.set_cookie(KEY_COOKIE, key, max_age=400 * 86400, httponly=True,
+                            samesite="Lax", secure=request.secure)
     return response
 
 
@@ -265,23 +267,34 @@ async def pcm_player_worklet(request: web.Request) -> web.FileResponse:
     return _static("pcm-player-worklet.js")
 
 
+def _is_home_name(host: str) -> bool:
+    """An address, or a name that only a home network can have given."""
+    try:
+        return bool(ipaddress.ip_address(host))
+    except ValueError:
+        return "." not in host or host.endswith((".local", ".lan", ".home", ".home.arpa", ".internal"))
+
+
 @web.middleware
 async def guard(request: web.Request, handler) -> web.StreamResponse:
     """Only our own page may connect. A phone that has accepted our certificate would
     otherwise let any website it visits listen to this PC."""
+    if request.remote not in request.app["own_addresses"]:
+        request.app["visited"].set()
     origin = request.headers.get("Origin")
-    if origin and urlsplit(origin).netloc != request.host:
+    foreign = origin and urlsplit(origin).netloc != request.host
+    # A website can also point its own name at this PC. With HTTPS our certificate
+    # does not fit that name, so this matters for --http only.
+    if foreign or not (request.secure or _is_home_name(request.url.host or "")):
         raise web.HTTPForbidden(text="Only this PC's own page can connect.")
     key = request.app["key"]
-    given = request.query.get("key") or request.cookies.get("key", "")
+    given = request.query.get("key") or request.cookies.get(KEY_COOKIE, "")
     if key and not hmac.compare_digest(given.encode(), key.encode()):
         raise web.HTTPForbidden(
             text="<!doctype html><meta name=viewport content='width=device-width'>"
                  "<body style='background:#000;color:#fff;font:18px system-ui;padding:2em'>"
                  "This PC only lets in who has its link. Scan the code in its window.",
             content_type="text/html")
-    if request.remote not in request.app["own_addresses"]:
-        request.app["visited"].set()
     return await handler(request)
 
 
@@ -308,7 +321,9 @@ async def audio_session(request: web.Request) -> web.Response:
         raise web.HTTPForbidden(text="Only from this PC.")
     wanted = str((await request.json())["type"])
     if len(app["pages"]) != 1:
-        raise web.HTTPConflict(text=f"{len(app['pages'])} phones are listening, it must be one.")
+        raise web.HTTPConflict(text=(
+            f"{len(app['pages'])} phones are listening, it must be one. A phone that lost its "
+            "connection still counts for about 40 seconds."))
     if app["session_report"]:
         raise web.HTTPConflict(text="Another measurement is running.")
     app["session_report"] = asyncio.get_running_loop().create_future()
@@ -693,7 +708,6 @@ def ensure_self_signed_cert() -> tuple[Path, Path] | None:
         return cert_path, key_path
     try:
         import datetime
-        import ipaddress
 
         from cryptography import x509
         from cryptography.hazmat.primitives import hashes, serialization

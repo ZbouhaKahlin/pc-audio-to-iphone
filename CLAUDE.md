@@ -157,7 +157,10 @@ default ~15.6 ms timer granularity exceeds the scheduler's grace window.
   against callbacks of an earlier link. Once one has played, a break opens the same one
   again (`reconnect()`): falling back instead left people on TCP after every WiFi hiccup.
 - The page counts silence in timer ticks, not by the clock. iOS freezes a page in the
-  background, and the clock would then report a lost connection on every return.
+  background, and the clock would then report a lost connection on every return. For
+  the same reason `reconnect()` adds up the time it spent trying.
+- A tap on the big button does what its label says (`press()`), never what the state
+  would suggest: the state changes between the look and the tap, and STOP is next to all.
 - **Every request with a foreign `Origin` is refused.** WebSockets have no same-origin
   rule, and a phone that accepted our certificate would let any website listen in. Edge
   blocks that by itself, so check it with a plain request, not in a browser.
@@ -197,7 +200,7 @@ default ~15.6 ms timer granularity exceeds the scheduler's grace window.
 - **Open lead: the Bluetooth mode for calls (HFP).** `audioSession.type =
   "play-and-record"` makes WebKit set the category PlayAndRecord with mode VideoChat and
   both Bluetooth options (`AudioSessionIOS.mm`, `AudioSession::setCategoryOverride`), and
-  iOS prefers HFP when a headset has both. No microphone is opened. Only evidence so far
+  iOS prefers HFP when a headset has both (Apple's page on `allowBluetoothA2DP`). No microphone is opened. Only evidence so far
   that this is faster: a forum post seen through a search result, iPhone 13 and AirPods
   Pro, iOS reporting 163 against 9 ms but only about 30 ms of real difference. So never
   trust `outputLatency` here, only `measure_ear.py --compare`. The price is mono at 24 kHz

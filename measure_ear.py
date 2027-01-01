@@ -282,7 +282,9 @@ def compare(open_client, switch, level: float = 0.25) -> dict[str, list[list[flo
             found[mode].append(ear)
             heard = describe(ear, ROUND_CHIRPS) if ear else "not heard"
             print(f"  {number} of {len(ROUNDS)}  {MODES[mode]:27} {heard}; "
-                  f"iOS itself says {phone['reportedMs']:.0f} ms", flush=True)
+                  f"iOS itself says {phone['reportedMs']:.0f} ms"
+                  + (f", {phone['stuckMs']:.0f} ms stuck in Safari" if phone["stuckMs"] >= 10 else ""),
+                  flush=True)
     finally:
         switch("own")
     return found
@@ -303,7 +305,8 @@ def verdict(found: dict[str, list[list[float]]]) -> str:
     lines = []
     for mode in list(MODES)[1:]:
         if len(middle[mode]) < 2:
-            lines.append(f"{MODES[mode]}: not heard in every round, so no result.")
+            lines.append(f"{MODES[mode]}: not heard in every round, so no result."
+                         + (" Is the phone set to silent?" if mode == "ambient" else ""))
             continue
         gain = usual - statistics.fmean(middle[mode])
         size = f"{abs(gain):.0f} ms {'faster' if gain > 0 else 'slower'} than full sound"
