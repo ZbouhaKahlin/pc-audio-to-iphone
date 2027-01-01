@@ -33,6 +33,8 @@ const TOO_EARLY_MS = 3;         // `base` may drop this much per BELIEVE_MS. Fas
 const BELIEVE_MS = 150;         // packets count once they have kept coming that long
 const LATER_MS = 4;             // `base` rises at once when every packet was this much
 const LATER_RUN_MS = 50;        // slower for this long
+const LATER_PAUSE_MS = 15;      // nothing came for longer: of that pause,
+const LATER_PAUSE_COUNTS_MS = 30; // only this much counts as "this long"
 const BIN_MS = 0.5;             // jitter histogram resolution
 const BINS = 500;
 const MARGIN_MS = 1;            // on top of the measured jitter
@@ -164,6 +166,7 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
     this.earlyFrames = 0;
     this.later = [];              // [travel, frames] of packets not judged yet
     this.laterSince = 0;
+    this.lastPacket = 0;
     this.lastLater = -Infinity;
     this.lastPatch = -Infinity;
     this.captureAt = null;        // [frame, PC clock in ms] of the newest packet
@@ -256,9 +259,17 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
     // When none is for a while, the way has become longer, or the audio clock ran ahead:
     // Apple plays 10 % faster for a second when Game Mode takes delay out of AirPods.
     // Until that is clear, these packets say nothing about the jitter.
+    const pause = LATER_PAUSE_MS + (this.burstMs < Infinity ? this.burstMs : 0);
     if (!this.later.length) this.laterSince = currentFrame;
+    else if ((currentFrame - this.lastPacket) * 1000 / sampleRate > pause) {
+      // The radio was silent. That is one late packet, not a long run of them.
+      const counts = LATER_PAUSE_COUNTS_MS / 1000 * sampleRate;
+      this.laterSince = Math.max(this.laterSince, currentFrame - counts);
+    }
+    this.lastPacket = currentFrame;
     this.later.push([travel, frames]);
-    if ((travel - this.base) * 1000 > LATER_MS) {
+    // On WiFi known to be uneven, a few late packets in a row are nothing new.
+    if ((travel - this.base) * 1000 > Math.max(LATER_MS, this.targetMs / 2)) {
       if (currentFrame - this.laterSince < LATER_RUN_MS / 1000 * sampleRate) return;
       // The newer half: while the clock still runs ahead, the older ones are outdated.
       const newer = this.later.slice(this.later.length >> 1);

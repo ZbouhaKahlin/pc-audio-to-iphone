@@ -324,14 +324,20 @@ def verdict(found: dict[str, list[list[float]]]) -> str:
 
 def game(open_client, report, level: float = 0.25) -> tuple[list[float], list[float | None]]:
     """The delay in ms of each round before and after a game is opened on the phone,
-    None for a round that was not heard."""
+    None for a round that was not heard. Without what is stuck in Safari: that comes and
+    goes by itself, and would look like the game's doing."""
     def one_round() -> float | None:
         ear, _speakers = measure(open_client, level, GAME_CHIRPS)
+        stuck = 0.0
         try:
-            says = f"iOS itself says {report()['reportedMs']:.0f} ms"
+            phone = report()
+            says = f"iOS itself says {phone['reportedMs']:.0f} ms"
+            if phone["stuckMs"] >= 10:
+                stuck = phone["stuckMs"]
+                says += f"; {stuck:.0f} ms more were stuck in Safari"
         except SystemExit:
             says = "the page does not answer"
-        ms = statistics.median(ear) * 1000 if ear else None
+        ms = statistics.median(ear) * 1000 - stuck if ear else None
         print(f"   {'not heard' if ms is None else f'{ms:.0f} ms'}; {says}", flush=True)
         return ms
 
@@ -355,12 +361,14 @@ def game_verdict(before: list[float], after: list[float | None]) -> str:
         return ("The AirPod was not heard. Is the page playing? Hold the AirPod closer to the "
                 "microphone, turn the phone up, and try again.")
     last = [ms for ms in after[-3:] if ms is not None]
-    if len(last) < 2:
+    if not last:
         return ("Nothing was heard at the end. Most likely the game stopped the page's sound: take "
                 "one that lets your own music play on, such as PPSSPP.")
+    if len(last) < 3 or max(last) - min(last) >= GAME_SURE_MS:
+        return "The last three rounds do not agree, so there is no result. Try again."
     usual, now = statistics.median(before), statistics.median(last)
     gain = usual - now
-    if gain > GAME_SURE_MS:
+    if min(before) - max(last) > GAME_SURE_MS:
         return (f"Game Mode works for this: {now:.0f} ms instead of {usual:.0f} ms, so {gain:.0f} ms "
                 "faster. Keep the game open in front while you listen.")
     return (f"No clear gain: {now:.0f} ms with the game, {usual:.0f} ms without. Was Game Mode on? "

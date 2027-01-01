@@ -193,6 +193,8 @@ default ~15.6 ms timer granularity exceeds the scheduler's grace window.
   then 10 s of extra delay when the audio clock runs ahead. That is how macOS takes out
   Game Mode's delay (it plays 10 % faster until it is gone), and most likely iOS too.
   Counted in waiting time, because packets that were held up arrive in one go.
+  A silent radio counts as 30 ms at most, and "late" means more than half of `target`:
+  without these two, `base` followed every pause on bad WiFi and sound was repeated.
 - `base` may fall only 3 ms at once, unless early packets keep coming for 150 ms
   (`measure()`). After a held-up audio thread it otherwise drops a little with every
   packet, and the player patches for seconds.

@@ -44,6 +44,7 @@ function arrivals(net, seed, driftPpm, packet, burst, slowerMs) {
     t -= Math.log(1 - stallChance()) * net.stallEvery * 1000;
     stalls.push([t, t + net.stall[0] + stallChance() * (net.stall[1] - net.stall[0])]);
   }
+  for (let t = 1500; net.pauseMs && t < SECONDS * 1000; t += 1000) stalls.push([t, t + net.pauseMs]);
   const packets = [];
   let last = 0;
   const burstMs = (packet * burst * 1000) / RATE;
@@ -211,7 +212,11 @@ check("calm, clocks -200 ppm apart", { net: CALM, driftPpm: -200 }, { delay: 18,
 check("calm, driver without short period", { net: CALM, packet: 240, burst: 2 }, { delay: 24, p95: 25, silencePerMinute: 0, gaps: 0 });
 check("typical", { net: TYPICAL }, { delay: 25, silencePerMinute: 30, patchedMs: 300 });
 check("typical, fewer gaps", { net: TYPICAL, mode: FEWER_GAPS }, { delay: 75, silencePerMinute: 0, patchedMs: 10, gaps: 0 });
-check("bad", { net: BAD }, { delay: 45, silencePerMinute: 300, patchedMs: 1200 });
+check("bad", { net: BAD }, { delay: 45, p95: 42, silencePerMinute: 300, patchedMs: 1200 });
+// Uneven WiFi is not slower WiFi: the delay must not follow each pause or late run.
+check("calm, a 90 ms pause every second", { net: { ...CALM, pauseMs: 90 } }, { delay: 18, p95: 20 });
+check("uneven", { net: { ...CALM, jitter: 4 } }, { delay: 33, p95: 35, silencePerMinute: 0 });
+check("calm, 2 x 5 ms, 11 ms blocks", { net: CALM, packet: 240, burst: 2, block: 512 }, { delay: 30, p95: 31, silencePerMinute: 0 });
 check("audio frozen for 200 ms", { net: CALM, freezeMs: 200 }, { delay: 18, p95: 30 });
 for (const stallMs of [60, 100, 200, 350]) {
   check(`audio thread ${stallMs} ms late`, { net: CALM, stallMs }, { delay: 18, silencePerMinute: 20, stuckError: 12 });
