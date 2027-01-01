@@ -47,7 +47,10 @@ WASAPI loopback (ctypes) ───────────┼ fallback 1: /pcm W
   what the second one replays: 12 s of real round trips to a phone on home WiFi.
 - `docs/` — the public website (GitHub Pages) and the pictures. Keep its answers and
   numbers the same as in `README.md`.
-- `requirements.txt` — pinned; tested on Python 3.12 / Windows 10.
+- `requirements.txt` — pinned; tested on Python 3.12 / Windows 10. Also pins what
+  aiortc brings along for encryption: with `cryptography` 51 the handshake never ends, and
+  the page quietly falls back to the slower WebSocket. Only a fresh install shows that,
+  as on GitHub; an old `.venv` keeps its versions.
 
 ## Run / verify
 

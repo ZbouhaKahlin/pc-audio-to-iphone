@@ -4,4 +4,6 @@ aiortc==1.14.0          # WebRTC stack + Opus encoding
 aioice==0.10.2          # server.py narrows its list of addresses, so keep this version
 aiohttp==3.14.1         # signaling endpoint + static file serving
 ifaddr==0.2.0           # lists network adapters (aioice already needs it)
+cryptography==49.0.0    # aiortc's encryption: with 51.0 no WebRTC connection ever completes
+pyOpenSSL==26.3.0       # goes with cryptography
 av==16.1.0              # PyAV (aiortc's codec backend; pinned for reproducibility)
