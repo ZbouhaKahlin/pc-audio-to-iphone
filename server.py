@@ -694,13 +694,18 @@ def get_all_ipv4() -> list[str]:
     """This PC's IPv4 addresses, the one the phone most likely needs first. A
     connected VPN takes over the default route, so real adapters go before it."""
     default = get_lan_ip()
+    return [ip for _virtual, _other, ip in ranked_ipv4(default)] or [default]
+
+
+def ranked_ipv4(default: str) -> list[tuple[bool, bool, str]]:
+    """(belongs to a virtual adapter, is not the default, address), best first."""
     ranked = []
     for adapter in ifaddr.get_adapters():
         virtual = any(word in adapter.nice_name.lower() for word in VIRTUAL_ADAPTERS)
         for ip in adapter.ips:
             if isinstance(ip.ip, str) and not ip.ip.startswith(("127.", "169.254.")):
                 ranked.append((virtual, ip.ip != default, ip.ip))
-    return [ip for _virtual, _other, ip in sorted(ranked)] or [default]
+    return sorted(ranked)
 
 
 def ensure_self_signed_cert() -> tuple[Path, Path] | None:
@@ -842,9 +847,9 @@ async def explain_when_nobody_comes(visited: asyncio.Event, port: int) -> None:
     def show(text: str, first: str = "  ") -> None:
         print(first + text.replace("\n", "\n" + " " * len(first)))
 
-    state = await asyncio.to_thread(firewall.ask, port)
-    if state and state["on"] and (state["all"] or state["blocked"]):  # it will not ask either
-        show(firewall.advice(state)[1])
+    says = await asyncio.to_thread(firewall.ask, port)
+    if says and set(says.values()) <= {"blocked", "all blocked"}:  # then it will not ask either
+        show(firewall.advice(says)[1])
         print(flush=True)
     try:
         await asyncio.wait_for(visited.wait(), NOBODY_CAME_S)
@@ -904,14 +909,16 @@ def print_devices() -> None:
         print(f"  [{index}] {name}{'   <- current default' if device_id == default else ''}")
 
 
-def choose_device(index: int | None) -> tuple[str | None, str]:
+def choose_device(index: int | None, device_id: str | None = None) -> tuple[str | None, str]:
     """(device id, name to show). The id is None to follow the default output."""
     try:
+        if device_id is not None:
+            return next(each for each in list_devices() if each[0] == device_id)
         if index is None:
             return None, f"{describe_device()[1]} (follows your default output)"
         return list_devices()[index]
-    except IndexError:
-        raise SystemExit(f"There is no device {index}. See --list-devices.")
+    except (IndexError, StopIteration):
+        raise SystemExit(f"There is no device {device_id if index is None else index}. See --list-devices.")
     except OSError as error:
         raise SystemExit(f"Windows has no usable output device. Enable one first. ({error})")
 
@@ -929,33 +936,37 @@ def check_port(port: int) -> None:
 
 def set_autostart(on: bool, arguments: list[str]) -> None:
     if not on:
-        print("It no longer starts with Windows." if autostart.turn_off()
+        print("It no longer starts with Windows. If it is running now, close its window."
+              if autostart.turn_off()
               else "It did not start with Windows, so nothing changed.")
         return
     place = autostart.turn_on(
         ROOT / "start.cmd", subprocess.list2cmdline([*arguments, "--after-sign-in"]))
     print("From now on it starts with Windows, in a minimized window in the taskbar.")
-    print(f"To undo that: start.cmd --autostart off   (or delete {place})")
-    print("Do not move this folder, or turn it on again afterwards.")
-    if "--private" not in arguments:
-        print("Anybody in your network can then listen at any time. To allow only who has the")
-        print("link: start.cmd --autostart on --private")
+    print("Only who has the link in its QR code can listen, because this PC may also join other")
+    print("networks. Scan the code once more with each phone.")
+    print(f"To undo that: .\\start.cmd --autostart off   (or delete {place})")
+    print("Do that before you move or delete this folder.")
 
 
-def wait_until_ready() -> None:
-    """Windows starts us before the WiFi is connected and sometimes before the sound is up."""
+def wait_until_ready(device_id: str | None) -> None:
+    """Windows starts us before the WiFi is connected and sometimes before the sound is up.
+    Without a network we go on after a while, but without the sound device we cannot."""
+    until = time.monotonic() + NOT_READY_S
+
     def missing() -> str | None:
-        if all(ip.startswith(("127.", "169.254.", "0.")) for ip in get_all_ipv4()):
-            return "network"
         try:
-            describe_device()
+            if device_id not in (None, *(each for each, _name in list_devices())):
+                return "sound device"
+            describe_device(device_id)
         except OSError:
             return "sound device"
-        return None
+        # The adapter of a VPN or a virtual machine is there at once, and no help.
+        online = any(not virtual for virtual, _other, _ip in ranked_ipv4(""))
+        return None if online or time.monotonic() > until else "network"
 
-    until = time.monotonic() + NOT_READY_S
     said = None
-    while (what := missing()) and time.monotonic() < until:
+    while what := missing():
         if what != said:
             print(f"Waiting for the {what}...", flush=True)
             said = what
@@ -980,10 +991,14 @@ def main() -> None:
     parser.add_argument("--private", action="store_true",
                         help="let in only who has this PC's link, which then holds a secret key")
     parser.add_argument("--autostart", choices=("on", "off"),
-                        help="from now on, start together with Windows with the other options given "
-                             "here (on), or no longer (off)")
+                        help="from now on, start together with Windows, with the other options given "
+                             "here and --private (on), or no longer (off)")
+    # Only for the shortcut. The numbers of --list-devices change when a device is added.
     parser.add_argument("--after-sign-in", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--device-id", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if not 0 < args.port < 65536:
+        parser.error("the port must be between 1 and 65535")
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="replace")  # a log file may not know every character
 
@@ -995,17 +1010,19 @@ def main() -> None:
         print_devices()
         return
     if args.autostart:
-        rest = [f"--{name}" for name in ("normal-engine", "http", "private")
-                if getattr(args, name.replace("-", "_"))]
+        rest = ["--private"]
+        rest += ["--normal-engine"] if args.normal_engine else []
+        rest += ["--http"] if args.http else []
         rest += ["--port", str(args.port)] if args.port != DEFAULT_PORT else []
-        rest += ["--device", str(args.device)] if args.device is not None else []
+        if args.device is not None and args.autostart == "on":
+            rest += ["--device-id", choose_device(args.device)[0]]
         set_autostart(args.autostart == "on", rest)
         return
     if args.after_sign_in:
-        wait_until_ready()
+        wait_until_ready(args.device_id)
 
     check_port(args.port)
-    device_id, device_name = choose_device(args.device)
+    device_id, device_name = choose_device(args.device, args.device_id)
     set_queue(device_id, short=not args.normal_engine)
     tune_windows_scheduling()
     app = web.Application(middlewares=[guard])

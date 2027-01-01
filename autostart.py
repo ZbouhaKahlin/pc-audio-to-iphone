@@ -1,11 +1,11 @@
-"""
+r"""
 autostart.py — start the bridge together with Windows, or stop doing so.
 
 Puts an ordinary shortcut to start.cmd in the user's own Startup folder, where anybody
 can see and delete it: no service, no registry, no administrator. It opens minimized.
 
-    start.cmd --autostart on             # also keeps the other options, such as --private
-    start.cmd --autostart off
+    .\start.cmd --autostart on            # keeps the other options, and is always --private
+    .\start.cmd --autostart off
 """
 
 import ctypes as C

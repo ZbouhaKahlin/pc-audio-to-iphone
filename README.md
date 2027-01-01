@@ -39,10 +39,11 @@ so the PC needs none.
 Next time, only steps 2 to 4. **Playing a game? Start this before the game**, so
 that the game's sound is faster too.
 
-**Want it always ready?** Open a command window in the folder and run
-`start.cmd --autostart on`. It then starts with Windows, minimized, and does nothing
-until a phone connects. `start.cmd --autostart off` ends that. Add `--private` if not
-everybody in your network may listen.
+**Want it always ready?** Open a terminal in the folder and run
+`.\start.cmd --autostart on`. It then starts with Windows, minimized, and does nothing
+until a phone connects. Only phones that opened the link from its QR code can listen, so
+scan that once more. `.\start.cmd --autostart off` ends it. Do that before you move or
+delete the folder.
 
 **You need:** Windows 10 or 11 (tested on Windows 10), and the PC and the phone in
 the same home network. The PC may be on a network cable.
@@ -88,7 +89,7 @@ version.
 
 **Can others hear my PC?**
 Anybody in the same network who opens the address can listen. At home that is usually
-fine. If not, start it with `start.cmd --private`: then the link in the QR code holds a
+fine. If not, start it with `.\start.cmd --private`: then the link in the QR code holds a
 secret key, and a phone without it is turned away. A phone that opened the link once is
 remembered. Other websites can never connect. On public WiFi, better do not run it.
 
@@ -203,7 +204,7 @@ to a device with nothing attached instead, such as a monitor without speakers.
 | Safari says the page isn't private | Expected. The page comes from your own PC, which makes its own certificate. Tap *Show Details → visit this website*. Without `https://` the phone does not allow the fast way of playing sound. |
 | Large delay | Look at the numbers on the page. A high `PC to phone` means WiFi trouble. If the page does not show it at all, you are on the slow fallback: open the `https://` address. If the numbers look fine but the sound is clearly later, close Safari completely and open the page again. |
 | Connected but silent | Is the PC playing something? Is that program turned up in Windows' volume mixer? On a few sound cards the PC's own volume counts too: turn it up. |
-| The PC's own sound crackles | Stop all sound, then start with `start.cmd --normal-engine`. It gives Windows its usual packets and sound queue back, for 10 to 15 ms more delay. Restarting the PC does the same until the next start. |
+| The PC's own sound crackles | Stop all sound, then start with `.\start.cmd --normal-engine`. It gives Windows its usual packets and sound queue back, for 10 to 15 ms more delay. Restarting the PC does the same until the next start. |
 | Rough or choppy sound | Tap `Mode: lowest delay` to switch to `fewer gaps`. Move closer to the router; prefer 5 GHz over 2.4 GHz. |
 
 Still stuck? [Open an issue](https://github.com/ZbouhaKahlin/pc-audio-to-iphone/issues)
@@ -232,6 +233,7 @@ python verify.py --transport datachannel # or pcm-ws, or webrtc
 node verify_player.mjs                   # the phone's player, on simulated WiFi
 python verify_page.py                    # the phone's page, in a real browser (needs: pip install playwright)
 python verify_queue.py                   # the shorter sound queue; changes nothing on the PC
+python verify_firewall.py                # what it says about the firewall, with made-up ones
 ```
 
 `verify.py` needs no phone. It checks packet framing, cadence, missing packets

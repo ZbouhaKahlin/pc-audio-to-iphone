@@ -31,10 +31,12 @@ WASAPI loopback (ctypes) ───────────┼ fallback 1: /pcm W
 - `qr.py` — the address as a QR code in the console. Our own, because `start.cmd` used
   to install packages only once: a new one would have broken every existing copy.
 - `autostart.py` — `--autostart on|off`: a shortcut in the user's Startup folder, which
-  starts us with the hidden `--after-sign-in` (waits for network and sound).
+  needs no admin rights. Always `--private`: a laptop also signs in on a café's WiFi. It
+  keeps the device's id, not its number, because numbers change when something is plugged in.
 - `firewall.py` — reads (never changes) the Windows Firewall rules, so that the window
-  can say why no phone gets through. It asks about the base `python.exe`: the one in
-  `.venv` only starts that, and the firewall sees the one that listens.
+  can say why no phone gets through. Each active network is judged on its own, and it
+  only claims to know when they agree. The rules name the python.exe that listens, which
+  is not the one in `.venv`: that only starts the other (`this_program()`).
 - `index.html` — the receiver page: transports and their fallback order, the
   audio output and its repair, the measured delay.
 - `pcm-player-worklet.js` — the adaptive player: learns the WiFi's jitter, plays
@@ -65,6 +67,7 @@ To verify changes without a phone:
   simulated WiFi, with limits on delay, silence and clicks.
 - `python verify_page.py` after any change to the page or to who may connect: the real
   server with made-up sound, in Edge. Needs `pip install playwright`, and no sound card.
+- `python verify_firewall.py` after any change to `firewall.py`.
 - `python verify_queue.py` after any change to `windows_queue.py`. It reads the real
   lists but replaces everything that writes or restarts a device.
 

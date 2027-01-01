@@ -7,71 +7,108 @@ server.py to say what is wrong instead of guessing.
     python firewall.py
 """
 
+import ctypes as C
 import json
+import os
 import subprocess
 import sys
 
-# The venv's python.exe only starts this one, which is what the firewall sees.
-PROGRAM = getattr(sys, "_base_executable", sys.executable)
-
-# Profiles: 1 domain, 2 private, 4 public. Direction 1 is inbound. Action 0 blocks.
+# Several networks can be active at once, a VPN's for example, each with its own rules.
+# Direction 1 is inbound, protocol 6 TCP and 256 any, action 0 blocks and 1 allows.
 _ASK = r"""
 $ErrorActionPreference = 'Stop'
-$program, $port = $args
-$firewall = New-Object -ComObject HNetCfg.FwPolicy2
-$now = $firewall.CurrentProfileTypes
-$on = @(1, 2, 4 | Where-Object { ($now -band $_) -and $firewall.FirewallEnabled($_) })
-$rules = @($firewall.Rules | Where-Object {
-    $_.Enabled -and $_.Direction -eq 1 -and ($_.Profiles -band $now) -and $_.Protocol -in 6, 256 -and
-    $(if ($_.ApplicationName) { [Environment]::ExpandEnvironmentVariables($_.ApplicationName) -eq $program }
-      else { -not $_.ServiceName -and $_.LocalPorts -and $port -in $_.LocalPorts.Split(',') })
-})
-ConvertTo-Json @{
-    on = $on.Count -gt 0
-    all = @($on | Where-Object { $firewall.BlockAllInboundTraffic($_) }).Count -gt 0
-    blocked = @($rules | Where-Object { $_.Action -eq 0 }).Count -gt 0
-    allowed = @($rules | Where-Object { $_.Action -eq 1 }).Count -gt 0
-    public = ($now -band 4) -ne 0
+$program = $env:BRIDGE_PROGRAM
+$port = [int]$env:BRIDGE_PORT
+$firewall = FIREWALL
+function Test-Port($ports) {
+    if (-not $ports -or $ports -eq '*') { return $true }
+    foreach ($part in $ports.Split(',')) {
+        if ($part -notmatch '^\s*(\d+)(-(\d+))?\s*$') { continue }
+        $last = if ($Matches[3]) { $Matches[3] } else { $Matches[1] }
+        if ($port -ge [int]$Matches[1] -and $port -le [int]$last) { return $true }
+    }
+    return $false
 }
+$rules = @($firewall.Rules | Where-Object {
+    $_.Enabled -and $_.Direction -eq 1 -and $_.Protocol -in 6, 256 -and
+    $(if ($_.ApplicationName) { [Environment]::ExpandEnvironmentVariables($_.ApplicationName) -eq $program }
+      else { -not $_.ServiceName -and -not $_.LocalAppPackageId }) -and
+    ($_.RemoteAddresses -eq '*' -or $_.RemoteAddresses -match 'LocalSubnet') -and (Test-Port $_.LocalPorts)
+})
+$networks = @(foreach ($profile in @{ id = 1; name = 'Domain' }, @{ id = 2; name = 'Private' }, @{ id = 4; name = 'Public' }) {
+    if (-not ($firewall.CurrentProfileTypes -band $profile.id)) { continue }
+    $here = @($rules | Where-Object { $_.Profiles -band $profile.id })
+    @{
+        name = $profile.name
+        says = $(if (-not $firewall.FirewallEnabled($profile.id)) { 'off' }
+            elseif ($firewall.BlockAllInboundTraffic($profile.id)) { 'all blocked' }
+            elseif (@($here | Where-Object { $_.Action -eq 0 }).Count) { 'blocked' }
+            elseif (@($here | Where-Object { $_.Action -eq 1 }).Count -or
+                $firewall.DefaultInboundAction($profile.id) -eq 1) { 'allowed' }
+            else { 'not allowed' })
+    }
+})
+ConvertTo-Json @{ networks = $networks } -Depth 3
 """
 
 
-def ask(port: int, program: str = PROGRAM) -> dict | None:
-    """What the firewall says about this program now, or None when it cannot be asked."""
+def this_program() -> str:
+    """The .exe the firewall sees. sys.executable would not do: the one in .venv only
+    starts another, and the Microsoft Store's is a link."""
+    path, size = C.create_unicode_buffer(32768), C.c_uint32(32768)
+    kernel32 = C.WinDLL("kernel32")
+    kernel32.GetCurrentProcess.restype = C.c_void_p
+    kernel32.QueryFullProcessImageNameW.argtypes = [C.c_void_p, C.c_uint32, C.c_wchar_p, C.c_void_p]
+    if kernel32.QueryFullProcessImageNameW(kernel32.GetCurrentProcess(), 0, path, C.byref(size)):
+        return path.value
+    return sys.executable
+
+
+def ask(
+    port: int, program: str | None = None, source: str = "New-Object -ComObject HNetCfg.FwPolicy2"
+) -> dict[str, str] | None:
+    """What the firewall says for each network this PC is in, by kind of network:
+    off, all blocked, blocked, allowed or not allowed. None when it cannot be asked."""
     try:
         answer = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-             f"& {{{_ASK}}} '{program.replace(chr(39), chr(39) * 2)}' '{port}'"],
-            capture_output=True, text=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW)
-        return json.loads(answer.stdout)
-    except (OSError, ValueError, subprocess.SubprocessError):
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", _ASK.replace("FIREWALL", source)],
+            env={**os.environ, "BRIDGE_PROGRAM": program or this_program(), "BRIDGE_PORT": str(port)},
+            capture_output=True, text=True, errors="replace", timeout=8,
+            creationflags=subprocess.CREATE_NO_WINDOW)
+        return {each["name"]: each["says"] for each in json.loads(answer.stdout)["networks"]} or None
+    except (OSError, ValueError, LookupError, TypeError, subprocess.SubprocessError):
         return None
 
 
-def advice(state: dict | None) -> tuple[bool, str]:
+def advice(says: dict[str, str] | None) -> tuple[bool, str]:
     """(is it surely the firewall, what to tell the user)"""
     where = "Windows Security > Firewall & network protection"
-    if state is None:
-        return False, (f"Is the program allowed in {where} >\n"
+    kinds = set(says.values()) if says else set()
+    if kinds == {"off", "allowed"}:
+        kinds = {"allowed"}
+    if len(kinds) != 1:  # not known, or not the same in all networks
+        return False, (f"Is this program allowed in {where} >\n"
                        "Allow an app through firewall? Tick Python, for Private and for Public.")
-    if not state["on"]:
-        return False, ("The Windows Firewall is off for this network, so it is not the cause. If you "
-                       "have\nanother firewall or antivirus program, allow Python there.")
-    if state["all"]:
+    kind = kinds.pop()
+    if kind == "off":
+        return False, ("The Windows Firewall is off, so it is not the cause. If you have another\n"
+                       "firewall or antivirus program, allow Python there.")
+    if kind == "allowed":
+        return False, "The Windows Firewall allows this program, so it is not the cause."
+    if kind == "all blocked":
         return True, ("The Windows Firewall blocks everything that comes in, this program too.\n"
                       f"{where} > your network:\n"
                       "untick \"Blocks all incoming connections\".")
-    if state["blocked"]:
+    if kind == "blocked":
         return True, ("The Windows Firewall blocks this program, probably because Cancel was clicked\n"
                       f"when it asked. {where} >\n"
                       "Advanced settings > Inbound Rules: delete the python.exe rules with a red sign,\n"
-                      "start this again, and click Allow.")
-    if not state["allowed"]:
-        network = "Public" if state["public"] else "Private"
-        return True, ("The Windows Firewall does not allow this program yet. Is its question still open\n"
-                      f"behind another window? If not: {where} >\n"
-                      f"Allow an app through firewall > tick Python for {network}.")
-    return False, "The Windows Firewall allows this program, so it is not the cause."
+                      "start this again, and click Allow. This needs an administrator.")
+    return True, ("The Windows Firewall does not allow this program yet. Is its question still open\n"
+                  "behind another window? If not, close this window, start it again and click Allow.\n"
+                  f"If it does not ask: {where} >\n"
+                  "Allow an app through firewall > Allow another app, and choose\n"
+                  f"{this_program()}")
 
 
 if __name__ == "__main__":
