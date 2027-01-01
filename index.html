@@ -76,6 +76,7 @@ const STUCK_MS = 30;            // hidden Safari delay worth repairing
 const MAX_REPAIRS_PER_MINUTE = 4;
 const RETRY_MS = 1000;
 const GIVE_UP_MS = 5 * 60000;   // the screen stays on while we keep trying
+const ROUGH_GAPS = 5;           // in a minute: say what the mode button is for
 const SILENT_TICKS = 40;        // 4 s without a single message: the PC is gone
 const LOWEST_DELAY = { minTargetMs: 1.5, maxTargetMs: 60 };
 const FEWER_GAPS = { minTargetMs: 60, maxTargetMs: 150 };
@@ -410,6 +411,9 @@ function showMetrics(metrics) {
   statsEl.textContent = text;
   link.packets = 0;
   link.countedAt = performance.now();
+  link.gapLog.push([link.countedAt, metrics.gaps]);
+  while (link.countedAt - link.gapLog[0][0] > 60000) link.gapLog.shift();
+  showMode();
 }
 
 // --------------------------------------------------------- PCM connections
@@ -441,7 +445,7 @@ function openLink(run, name) {
     run, name, streamId: streamCounter,
     label: "Playing. Keep this page open.",
     ready: false, played: false, configured: false, pings: [], silentTicks: 0,
-    packets: 0, countedAt: performance.now(),
+    packets: 0, countedAt: performance.now(), gapLog: [],
     close() {}, send() {},
   };
   const opened = link;
@@ -698,7 +702,11 @@ function smoothMode() {
 }
 
 function showMode() {
-  modeBtn.textContent = smoothMode() ? "Mode: fewer gaps" : "Mode: lowest delay";
+  const log = link ? link.gapLog : [];
+  const rough = log.length > 0 && log[log.length - 1][1] - log[0][1] >= ROUGH_GAPS;
+  const text = smoothMode() ? "Mode: fewer gaps"
+    : rough ? "Rough WiFi? Tap for fewer gaps" : "Mode: lowest delay";
+  if (modeBtn.textContent !== text) modeBtn.textContent = text;
 }
 
 modeBtn.addEventListener("click", () => {

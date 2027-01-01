@@ -357,6 +357,15 @@ def check_modes(browser, server: Server) -> None:
     answers = [ask("play-and-record"), ask("own")]
     check("the PC can ask without changing anything", ask("report") == kind() == "playback", kind())
     check("the PC can switch the mode and back", answers == ["play-and-record", "playback"], answers)
+    gaps = lambda n: page.page.evaluate("""(n) => { handlePlayerMessage(output, { type: "metrics",
+        streamId: link.streamId, gaps: n, playingCapturedMs: null, bufferedMs: 9, targetMs: 9 });
+        return modeBtn.textContent; }""", n)
+    label = [gaps(4), gaps(5)]
+    check("the mode button says what it is for when the WiFi is rough",
+          label == ["Mode: lowest delay", "Rough WiFi? Tap for fewer gaps"], label)
+    page.page.click("#mode")
+    label = gaps(9)
+    check("and not any more once it was tapped", label == "Mode: fewer gaps", label)
     page.page.click("#bluetooth")
     check("the button switches it too", kind() == "play-and-record", kind())
     page.page.reload()

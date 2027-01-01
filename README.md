@@ -154,7 +154,8 @@ prints the true delay, Bluetooth included. Nothing is saved or sent.
   most of what is left.
 - **Mode: lowest delay / fewer gaps.** The first keeps the buffer as small as
   the WiFi allows, and fills in the few pieces that come too late. If you hear
-  rough spots or dropouts, tap it to switch to a steady 60 ms or more.
+  rough spots or dropouts, tap it to switch to a steady 60 ms or more. On rough WiFi
+  the button suggests it by itself.
 - **Stuck sound output.** Safari has an open bug
   ([WebKit 293296](https://bugs.webkit.org/show_bug.cgi?id=293296)): when its
   audio thread stalls once, all later sound stays late by that much, and pressing
