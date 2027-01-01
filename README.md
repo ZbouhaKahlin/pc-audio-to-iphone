@@ -25,19 +25,18 @@ so the PC needs none.
 
 ## Quick start, no coding needed
 
-1. Install [Python 3.12](https://www.python.org/downloads/) and tick
-   **Add python.exe to PATH**.
-2. [Download this project](https://github.com/ZbouhaKahlin/pc-audio-to-iphone/archive/refs/heads/main.zip)
+1. [Download this project](https://github.com/ZbouhaKahlin/pc-audio-to-iphone/archive/refs/heads/main.zip)
    and unzip it.
-3. Double-click **`start.cmd`**. The first time it sets itself up, which takes about
-   a minute. If Windows warns about an unknown publisher, choose *Run*. When the
-   firewall asks, click **Allow**.
-4. The window shows an address like `https://192.168.1.42:8080`. Open it in
-   Safari on your iPhone. Safari says the page is not private, which is
-   [expected](#troubleshooting): tap **Show Details → visit this website**.
-5. Put in your AirPods and tap **START**.
+2. Double-click **`start.cmd`**. The first time it sets itself up, which takes about
+   a minute. It needs Python, and if that is missing it offers to install it: press
+   **Y**. If Windows warns about an unknown publisher, choose *Run*. When the firewall
+   asks, click **Allow**.
+3. The window shows a QR code. Point your iPhone's camera at it and tap the link, or
+   type the address below it into Safari. Safari says the page is not private, which
+   is [expected](#troubleshooting): tap **Show Details → visit this website**.
+4. Put in your AirPods and tap **START**.
 
-Next time, only steps 3 to 5. **Playing a game? Start this before the game**, so
+Next time, only steps 2 to 4. **Playing a game? Start this before the game**, so
 that the game's sound is faster too.
 
 **You need:** Windows 10 or 11 (tested on Windows 10), and the PC and the phone in
@@ -83,9 +82,10 @@ Yes, for everybody. Use it, change it, share it, also at work. No ads, no paid
 version.
 
 **Can others hear my PC?**
-Anybody in the same network who opens the address can listen, because there is no
-password. At home that is usually fine. Do not run it on public WiFi, and close the
-window when you are done.
+Anybody in the same network who opens the address can listen. At home that is usually
+fine. If not, start it with `start.cmd --private`: then the link in the QR code holds a
+secret key, and a phone without it is turned away. A phone that opened the link once is
+remembered. Other websites can never connect. On public WiFi, better do not run it.
 
 **Android, iPad, another laptop?**
 Yes, any modern browser.
@@ -96,6 +96,10 @@ Only for the setup. After that everything stays in your home network.
 **How good is the sound?**
 Uncompressed 48 kHz 16-bit stereo up to the phone. The last step uses the phone's
 normal Bluetooth quality.
+
+**What if the WiFi drops out, or I restart the program?**
+The page connects again by itself. It gives up after 5 minutes, so that the phone's
+screen can turn off.
 
 **The sound stops when I lock the phone.**
 Keep the page open and the screen on. The page keeps the screen awake by itself
@@ -151,6 +155,12 @@ prints the true delay, Bluetooth included. Nothing is saved or sent.
   audio thread stalls once, all later sound stays late by that much, and pressing
   START again does not help. The page notices the stall and moves to a fresh
   output. If iOS wants a tap for that, the button says **FIX DELAY**.
+- **Worth a try: call mode** (not measured on a real iPhone yet). iOS sends sound to
+  AirPods in one of two ways: one for music, and one for calls that is made for less
+  delay. The button `AirPods: full sound` on the page switches to the one for calls.
+  It sounds duller and is mono, so you no longer hear where a sound comes from. To see
+  what it gains with your AirPods, hold one against the PC's microphone for 80 seconds
+  while the page plays: `.\.venv\Scripts\python measure_ear.py --compare`.
 - **Worth a try: Game Mode** (iOS 18 or later, not measured yet). Apple says it
   lowers the delay of AirPods, but it only turns on for a game in full screen, not
   for Safari. So start the page, then open any game from the App Store that lets
@@ -177,8 +187,8 @@ default output to a device with nothing attached, such as a monitor without spea
 
 | Problem | Fix |
 | --- | --- |
-| The page won't load on the phone | Same network? Firewall allowed? Try the other addresses in the window. Some routers keep WiFi devices apart ("AP isolation"): turn that off. |
-| I clicked Cancel in the firewall window | Windows Security → Firewall & network protection → *Allow an app through firewall* → enable Python. Or delete the "python.exe" block rules and start again. |
+| The page won't load on the phone | Same network, and no VPN on the phone? Firewall allowed, see the next line? Try the other addresses in the window. Some routers keep WiFi devices apart ("AP isolation"): turn that off. |
+| I clicked Cancel in the firewall window | Windows Security → Firewall & network protection → *Allow an app through firewall* → tick Python for *Private* and *Public*. Windows often calls a home network public. Or delete the "python.exe" block rules and start again. |
 | Safari says the page isn't private | Expected. The page comes from your own PC, which makes its own certificate. Tap *Show Details → visit this website*. Without `https://` the phone does not allow the fast way of playing sound. |
 | Large delay | Look at the numbers on the page. A high `PC to phone` means WiFi trouble. If the page does not show it at all, you are on the slow fallback: open the `https://` address. If the numbers look fine but the sound is clearly later, close Safari completely and open the page again. |
 | Connected but silent | Is the PC playing something? Is its volume up? The phone gets the sound after the PC's volume. |
@@ -209,6 +219,7 @@ technical notes, including what has already been tried and why it is built this 
 python verify.py                         # the running server, all three transports
 python verify.py --transport datachannel # or pcm-ws, or webrtc
 node verify_player.mjs                   # the phone's player, on simulated WiFi
+python verify_page.py                    # the phone's page, in a real browser (needs: pip install playwright)
 python verify_queue.py                   # the shorter sound queue; changes nothing on the PC
 ```
 
@@ -218,7 +229,9 @@ packets/s, zero PTS gaps, matching clocks during tone and silence). It plays an
 almost inaudible tone on the default output, which must be the one captured and
 not muted. `verify_player.mjs` runs the real player code and checks delay, gaps
 and clicks on calm, typical and bad WiFi, on a recording of a real home WiFi
-(`wifi_trace.json`), and when the phone itself hiccups.
+(`wifi_trace.json`), and when the phone itself hiccups. `verify_page.py` starts the real
+server with made-up sound and checks that the page plays, comes back after the PC is
+gone, stops, and keeps strangers out.
 
 ## License
 

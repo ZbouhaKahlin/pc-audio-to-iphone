@@ -914,6 +914,8 @@ def main() -> None:
         stream.reconfigure(errors="replace")  # a log file may not know every character
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    # It reports every address pair it tries, which pushes the QR code out of the window.
+    logging.getLogger("aioice").setLevel(logging.WARNING)
 
     if args.list_devices:
         print_devices()

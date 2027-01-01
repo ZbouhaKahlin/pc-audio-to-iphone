@@ -24,15 +24,19 @@ WASAPI loopback (ctypes) ───────────┼ fallback 1: /pcm W
   waits inside Windows, before loopback can hear it.
 - `server.py` — puts the capture into packets and serves everything:
   `POST /pcm-offer` (data channel), `GET /pcm` (WebSocket), `POST /offer`
-  (WebRTC audio, `LoopbackAudioTrack`), static files. One process, ONE port
+  (WebRTC audio, `LoopbackAudioTrack`), static files, and `POST /audio-session` for
+  `measure_ear.py --compare`. `guard` refuses other websites and, with `--private`,
+  phones without the key. One process, ONE port
   (`--port`, 8080), normally HTTPS with an auto self-signed certificate.
+- `qr.py` — the address as a QR code in the console. Our own, because `start.cmd` used
+  to install packages only once: a new one would have broken every existing copy.
 - `index.html` — the receiver page: transports and their fallback order, the
   audio output and its repair, the measured delay.
 - `pcm-player-worklet.js` — the adaptive player: learns the WiFi's jitter, plays
   as early as that allows, and detects Safari's hidden delay.
 - `measure_ear.py` — the only check that includes Bluetooth: chirps on the PC, heard
   by its microphone with an AirPod held against it. Needs a person and a phone.
-- `verify.py`, `verify_player.mjs` — the checks, see below. `wifi_trace.json` is
+- `verify.py`, `verify_player.mjs`, `verify_page.py` — the checks, see below. `wifi_trace.json` is
   what the second one replays: 12 s of real round trips to a phone on home WiFi.
 - `docs/` — the public website (GitHub Pages) and the pictures. Keep its answers and
   numbers the same as in `README.md`.
@@ -54,6 +58,8 @@ To verify changes without a phone:
   show about 50 packets/s, zero PTS gaps and matching clocks, in tone and silence.
 - `node verify_player.mjs` after any change to the worklet: the real file on
   simulated WiFi, with limits on delay, silence and clicks.
+- `python verify_page.py` after any change to the page or to who may connect: the real
+  server with made-up sound, in Edge. Needs `pip install playwright`, and no sound card.
 - `python verify_queue.py` after any change to `windows_queue.py`. It reads the real
   lists but replaces everything that writes or restarts a device.
 
@@ -148,7 +154,13 @@ default ~15.6 ms timer granularity exceeds the scheduler's grace window.
   WebSocket text message. After that binary = audio, text = ping/pong JSON.
 - Transports are tried in order (data channel, WebSocket, WebRTC audio), each at
   most once per START and never two at a time. `openLink`/`closeLink` guard
-  against callbacks of an earlier link.
+  against callbacks of an earlier link. Once one has played, a break opens the same one
+  again (`reconnect()`): falling back instead left people on TCP after every WiFi hiccup.
+- The page counts silence in timer ticks, not by the clock. iOS freezes a page in the
+  background, and the clock would then report a lost connection on every return.
+- **Every request with a foreign `Origin` is refused.** WebSockets have no same-origin
+  rule, and a phone that accepted our certificate would let any website listen in. Edge
+  blocks that by itself, so check it with a plain request, not in a browser.
 
 ### Player and Safari
 
@@ -181,8 +193,16 @@ default ~15.6 ms timer granularity exceeds the scheduler's grace window.
   the hidden delay, and must be read repeatedly.
 - AudioWorklet and Wake Lock need a secure context, hence the self-signed HTTPS.
   `--http` leaves only the WebRTC fallback on a phone.
-- AirPods add about 130 to 180 ms over Bluetooth. No web page can change that.
-  Do not promise zero latency.
+- AirPods add about 130 to 180 ms over Bluetooth. Do not promise zero latency.
+- **Open lead: the Bluetooth mode for calls (HFP).** `audioSession.type =
+  "play-and-record"` makes WebKit set the category PlayAndRecord with mode VideoChat and
+  both Bluetooth options (`AudioSessionIOS.mm`, `AudioSession::setCategoryOverride`), and
+  iOS prefers HFP when a headset has both. No microphone is opened. Only evidence so far
+  that this is faster: a forum post seen through a search result, iPhone 13 and AirPods
+  Pro, iOS reporting 163 against 9 ms but only about 30 ms of real difference. So never
+  trust `outputLatency` here, only `measure_ear.py --compare`. The price is mono at 24 kHz
+  or less. If the number iOS reports does not move, HFP did not start, and the next thing
+  to try is `getUserMedia`, which may also move the sound to the phone's speaker.
 - **Open lead: iOS Game Mode.** Apple says it lowers AirPods' delay; how much is not
   published. It turns on only for a full-screen app marked as a game (`Info.plist`:
   games category, `LSSupportsGameMode`, before iOS 18.6 `GCSupportsGameMode`), never
