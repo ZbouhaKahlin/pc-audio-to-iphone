@@ -130,6 +130,9 @@ default ~15.6 ms timer granularity exceeds the scheduler's grace window.
   is that of the new sound. Lost packets come one at a time on real WiFi (18 of
   4500, never more than 2 in a row), so this makes them good one packet later. TCP
   and WebRTC audio have their own way and repeat nothing.
+- **Loopback hears the sound before the PC's volume control.** Measured on Realtek: one
+  step down (0.75 dB) changed the capture by 0.0 %, not 8 %. Microsoft documents it as
+  the default, mute included. Old drivers that do the volume in software may differ.
 - **The engine period is shared.** Windows runs its audio engine at the shortest
   period any stream asks for, so our silent stream sets it for every app: 128
   frames (2.67 ms) on Realtek, where the default is 480. It stays that short for

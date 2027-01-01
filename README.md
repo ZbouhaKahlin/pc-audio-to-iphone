@@ -188,8 +188,10 @@ another one. To always send a specific one:
 .\.venv\Scripts\python server.py --device 0
 ```
 
-**The PC speakers keep playing too.** If you don't want to hear them, set Windows'
-default output to a device with nothing attached, such as a monitor without speakers.
+**The PC speakers keep playing too?** Turn the PC's volume down to 0. The phone still
+gets the full sound, because it is picked up before the PC's volume control. If the
+phone goes quiet as well, which a few sound cards may do, set Windows' default output
+to a device with nothing attached instead, such as a monitor without speakers.
 
 ## Troubleshooting
 
@@ -199,7 +201,7 @@ default output to a device with nothing attached, such as a monitor without spea
 | I clicked Cancel in the firewall window | Windows Security → Firewall & network protection → *Allow an app through firewall* → tick Python for *Private* and *Public*. Windows often calls a home network public. Or delete the "python.exe" block rules and start again. |
 | Safari says the page isn't private | Expected. The page comes from your own PC, which makes its own certificate. Tap *Show Details → visit this website*. Without `https://` the phone does not allow the fast way of playing sound. |
 | Large delay | Look at the numbers on the page. A high `PC to phone` means WiFi trouble. If the page does not show it at all, you are on the slow fallback: open the `https://` address. If the numbers look fine but the sound is clearly later, close Safari completely and open the page again. |
-| Connected but silent | Is the PC playing something? Is its volume up? The phone gets the sound after the PC's volume. |
+| Connected but silent | Is the PC playing something? Is that program turned up in Windows' volume mixer? On a few sound cards the PC's own volume counts too: turn it up. |
 | The PC's own sound crackles | Stop all sound, then start with `start.cmd --normal-engine`. It gives Windows its usual packets and sound queue back, for 10 to 15 ms more delay. Restarting the PC does the same until the next start. |
 | Rough or choppy sound | Tap `Mode: lowest delay` to switch to `fewer gaps`. Move closer to the router; prefer 5 GHz over 2.4 GHz. |
 

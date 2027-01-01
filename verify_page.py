@@ -49,6 +49,7 @@ def serve(arguments: list[str]) -> None:
     server.set_queue = lambda *_args, **_kwargs: None
     server.choose_device = lambda _index: (None, "made-up sound")
     server.firewall.ask = lambda *_args: None
+    server.hears_before_volume = lambda _id: False
     sys.argv = ["server.py", *arguments]
     server.main()
 

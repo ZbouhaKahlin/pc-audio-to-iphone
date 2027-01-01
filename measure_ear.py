@@ -394,6 +394,8 @@ def main() -> None:
     print(f"Listening with {wasapi._device_name(mic)}.")
     if windows_queue._is_playing(wasapi.describe_device()[0]):
         print("Something else is playing on this PC. Pause it, or it may drown the chirps.")
+    if wasapi.hears_before_volume():
+        print("Turn the PC's volume down to 0, so that only the AirPod is heard.")
     if args.game:
         print("Hold one AirPod against it and keep still. This takes up to 2 minutes.", flush=True)
         switch_phone(args.port, "report")  # says so now if no phone is listening

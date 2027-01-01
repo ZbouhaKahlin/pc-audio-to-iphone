@@ -55,7 +55,9 @@ from av import AudioFrame
 import autostart
 import firewall
 import qr
-from wasapi_loopback import CHANNELS, FRAME_BYTES, RATE, LoopbackStream, describe_device, list_devices
+from wasapi_loopback import (
+    CHANNELS, FRAME_BYTES, RATE, LoopbackStream, describe_device, hears_before_volume, list_devices,
+)
 from windows_queue import set_queue
 
 ROOT = Path(__file__).parent
@@ -798,7 +800,7 @@ def link_key() -> str:
     return key
 
 
-def print_banner(device_name: str, port: int, scheme: str, key: str | None) -> None:
+def print_banner(device_name: str, port: int, scheme: str, key: str | None, volume_free: bool) -> None:
     primary, *others = get_all_ipv4()
     end = f":{port}" + (f"/?key={key}" if key else "")
     print()
@@ -827,6 +829,9 @@ def print_banner(device_name: str, port: int, scheme: str, key: str | None) -> N
     print("=" * 66)
     print("  If the Windows Firewall asks, click ALLOW, otherwise the phone cannot")
     print("  reach this PC.")
+    if volume_free:
+        print("  To silence this PC's own speakers, turn its volume down to 0. The phone still")
+        print("  gets the full sound.")
     if key:
         print("  Private: only who has this link can listen.")
     print(flush=True)
@@ -882,7 +887,7 @@ async def run_servers(app: web.Application, port: int, device_name: str, force_h
             ssl_ctx = None
 
     await web.TCPSite(runner, "0.0.0.0", port, ssl_context=ssl_ctx).start()
-    print_banner(device_name, port, scheme, app["key"])
+    print_banner(device_name, port, scheme, app["key"], app["volume_free"])
     hint = asyncio.create_task(explain_when_nobody_comes(app["visited"], port))
     try:
         while True:  # until Ctrl+C, which Windows only notices when we wake up
@@ -1005,6 +1010,7 @@ def main() -> None:
     tune_windows_scheduling()
     app = web.Application(middlewares=[guard])
     app["key"] = link_key() if args.private else None
+    app["volume_free"] = hears_before_volume(device_id)
     app["own_addresses"] = {"127.0.0.1", *get_all_ipv4()}
     app["visited"] = asyncio.Event()
     app["pages"] = set()  # how to send text to each page that is listening
