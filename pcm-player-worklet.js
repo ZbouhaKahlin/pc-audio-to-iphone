@@ -31,6 +31,8 @@ const HISTORY_S = 1.5;          // ring size: past audio (for jumps) + future au
 const BASE_WINDOW_S = 2;        // `base` is the minimum of the last 2 to 4 s
 const TOO_EARLY_MS = 3;         // `base` may drop this much per BELIEVE_MS. Faster
 const BELIEVE_MS = 150;         // packets count once they have kept coming that long
+const LATER_MS = 4;             // `base` rises at once when every packet was this much
+const LATER_RUN_MS = 50;        // slower for this long
 const BIN_MS = 0.5;             // jitter histogram resolution
 const BINS = 500;
 const MARGIN_MS = 1;            // on top of the measured jitter
@@ -41,8 +43,9 @@ const MEMORY_S = 8;             // how long the histogram remembers
 const MAX_SPEED = 0.004;        // 0.4 %, about 7 cents: not audible
 const SPEED_GAIN = 0.25;        // speed change per second of error
 const JUMP_MS = 18;
-const JUMP_BACK_MS = 8;         // only while patches show that we play too early
+const JUMP_BACK_MS = 6;         // only while patches show that we play too early
 const JUMP_COOLDOWN_MS = 250;
+const JUMP_BACK_COOLDOWN_MS = 60;
 const JUMP_FADE_MS = 8;
 const JUMP_SEARCH_MS = 5;
 const EDGE_FADE_MS = 4;
@@ -159,6 +162,9 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
     this.baseBelieved = Infinity;
     this.believedFrames = 0;
     this.earlyFrames = 0;
+    this.later = [];              // [travel, frames] of packets not judged yet
+    this.laterSince = 0;
+    this.lastLater = -Infinity;
     this.lastPatch = -Infinity;
     this.captureAt = null;        // [frame, PC clock in ms] of the newest packet
     this.learnedAt = Infinity;
@@ -246,7 +252,30 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
       this.believedFrames = 0;
     }
 
-    const bin = Math.min(BINS - 1, Math.floor((travel - this.base) * 1000 / BIN_MS));
+    // Packets that were held up come in one go, and the last of them is fast again.
+    // When none is for a while, the way has become longer, or the audio clock ran ahead:
+    // Apple plays 10 % faster for a second when Game Mode takes delay out of AirPods.
+    // Until that is clear, these packets say nothing about the jitter.
+    if (!this.later.length) this.laterSince = currentFrame;
+    this.later.push([travel, frames]);
+    if ((travel - this.base) * 1000 > LATER_MS) {
+      if (currentFrame - this.laterSince < LATER_RUN_MS / 1000 * sampleRate) return;
+      // The newer half: while the clock still runs ahead, the older ones are outdated.
+      const newer = this.later.slice(this.later.length >> 1);
+      this.base = Math.min(...newer.map(([each]) => each));
+      this.baseNow = this.baseBelieved = this.base;
+      this.baseBefore = Infinity;
+      this.baseRotated = currentFrame;
+      this.lastLater = currentFrame;
+    }
+    for (const [each, count] of this.later) this.remember(Math.max(0, each - this.base), count);
+    this.later.length = 0;
+    const wanted = this.bestWait() + MARGIN_MS + 1000 * (TAPS / 2 + 1) / this.rate;
+    this.targetMs = Math.min(this.maxTargetMs, Math.max(this.minTargetMs, wanted));
+  }
+
+  remember(jitter, frames) {
+    const bin = Math.min(BINS - 1, Math.floor(jitter * 1000 / BIN_MS));
     const keep = 1 - frames / (MEMORY_S * this.rate);
     // Growing the new entry instead of shrinking all old ones is the same
     // forgetting curve for one addition per packet.
@@ -262,8 +291,6 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
       this.histogramWeight = weight;
       this.histogramStep = 1;
     }
-    const wanted = this.bestWait() + MARGIN_MS + 1000 * (TAPS / 2 + 1) / this.rate;
-    this.targetMs = Math.min(this.maxTargetMs, Math.max(this.minTargetMs, wanted));
   }
 
   // How long to wait for late packets, in ms: where one more millisecond of delay
@@ -542,11 +569,12 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
 
     const error = (ideal - this.position) / this.rate;       // > 0: running late
     // Back only when it is needed now: slowing down is gentler than repeating sound.
-    const patching = currentFrame - this.lastPatch < sampleRate / 10;
-    if (!this.fade && (error * 1000 > JUMP_MS || (patching && error * 1000 < -JUMP_BACK_MS)) &&
-        currentFrame - this.lastJump > JUMP_COOLDOWN_MS / 1000 * sampleRate) {
-      this.jump(ideal);
-    }
+    const since = (frame) => (currentFrame - frame) * 1000 / sampleRate;
+    const back = since(this.lastLater) < 100 ? LATER_MS : since(this.lastPatch) < 100 ? JUMP_BACK_MS : Infinity;
+    if (!this.fade && (
+      (error * 1000 > JUMP_MS && since(this.lastJump) > JUMP_COOLDOWN_MS) ||
+      (error * 1000 < -back && since(this.lastJump) > JUMP_BACK_COOLDOWN_MS)
+    )) this.jump(ideal);
     const wantedSpeed = Math.max(-MAX_SPEED, Math.min(MAX_SPEED, error * SPEED_GAIN));
     this.speed += (wantedSpeed - this.speed) * 0.05;         // no sudden pitch steps
     const step = ratio * (1 + this.speed);

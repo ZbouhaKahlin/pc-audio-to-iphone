@@ -161,10 +161,13 @@ prints the true delay, Bluetooth included. Nothing is saved or sent.
   It sounds duller and is mono, so you no longer hear where a sound comes from. To see
   what it gains with your AirPods, hold one against the PC's microphone for 80 seconds
   while the page plays: `.\.venv\Scripts\python measure_ear.py --compare`.
-- **Worth a try: Game Mode** (iOS 18 or later, not measured yet). Apple says it
-  lowers the delay of AirPods, but it only turns on for a game in full screen, not
-  for Safari. So start the page, then open any game from the App Store that lets
-  your own music play on, and leave it open. `measure_ear.py` shows whether it helps.
+- **Worth a try: Game Mode** (iOS 18 or later, not measured on an iPhone yet). On a Mac
+  it takes AirPods [from 151 to 60 ms](https://developer.apple.com/forums/thread/764070).
+  It only turns on for a game in full screen, not for Safari. So start the page, then
+  open a game that lets other sound play on, and leave it open. The free app
+  [PPSSPP](https://apps.apple.com/app/ppsspp-psp-emulator/id6496972903) does, and its
+  menu is enough. To see what you gain, hold an AirPod against the PC's microphone and
+  run `.\.venv\Scripts\python measure_ear.py --game`. It tells you when to open the game.
 
 ## Choosing what is sent
 

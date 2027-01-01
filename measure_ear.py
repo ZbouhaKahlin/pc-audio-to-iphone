@@ -9,6 +9,7 @@ microphone.
     2. Hold one AirPod against the PC's microphone.
     3. python measure_ear.py            (about 20 seconds)
 
+    python measure_ear.py --game        # does iOS' Game Mode make it faster (2 minutes)
     python measure_ear.py --compare     # which Bluetooth mode is fastest (80 seconds)
     python measure_ear.py --list-mics   # names of the microphones
     python measure_ear.py --mic 1       # use another one than Windows' default
@@ -52,6 +53,9 @@ MODES = {
 }
 ROUNDS = [*MODES, *reversed(MODES)]
 ROUND_CHIRPS = 10
+GAME_CHIRPS = 6
+GAME_ROUNDS = 14                # how long to wait for Game Mode, about 90 seconds
+GAME_SURE_MS = 15               # this much faster, three rounds in a row, is no accident
 _RECORDING = 1
 _RAW = 1                        # AUDCLNT_STREAMOPTIONS_RAW
 
@@ -318,13 +322,62 @@ def verdict(found: dict[str, list[list[float]]]) -> str:
     return "\n".join(lines)
 
 
+def game(open_client, report, level: float = 0.25) -> tuple[list[float], list[float | None]]:
+    """The delay in ms of each round before and after a game is opened on the phone,
+    None for a round that was not heard."""
+    def one_round() -> float | None:
+        ear, _speakers = measure(open_client, level, GAME_CHIRPS)
+        try:
+            says = f"iOS itself says {report()['reportedMs']:.0f} ms"
+        except SystemExit:
+            says = "the page does not answer"
+        ms = statistics.median(ear) * 1000 if ear else None
+        print(f"   {'not heard' if ms is None else f'{ms:.0f} ms'}; {says}", flush=True)
+        return ms
+
+    print("1. Leave the page open in front of you.", flush=True)
+    before = [ms for ms in (one_round(), one_round(), one_round()) if ms is not None]
+    after: list[float | None] = []
+    if len(before) < 2:
+        return before, after
+    print("2. Now open a game on the phone and leave it in front. The free app PPSSPP does, its\n"
+          "   menu is enough. Keep the AirPod where it is.", flush=True)
+    while len(after) < GAME_ROUNDS:
+        after.append(one_round())
+        last = [ms for ms in after[-3:] if ms is not None and min(before) - ms > GAME_SURE_MS]
+        if len(last) == 3 and max(last) - min(last) < GAME_SURE_MS:
+            break
+    return before, after
+
+
+def game_verdict(before: list[float], after: list[float | None]) -> str:
+    if len(before) < 2:
+        return ("The AirPod was not heard. Is the page playing? Hold the AirPod closer to the "
+                "microphone, turn the phone up, and try again.")
+    last = [ms for ms in after[-3:] if ms is not None]
+    if len(last) < 2:
+        return ("Nothing was heard at the end. Most likely the game stopped the page's sound: take "
+                "one that lets your own music play on, such as PPSSPP.")
+    usual, now = statistics.median(before), statistics.median(last)
+    gain = usual - now
+    if gain > GAME_SURE_MS:
+        return (f"Game Mode works for this: {now:.0f} ms instead of {usual:.0f} ms, so {gain:.0f} ms "
+                "faster. Keep the game open in front while you listen.")
+    return (f"No clear gain: {now:.0f} ms with the game, {usual:.0f} ms without. Was Game Mode on? "
+            "With the game open, swipe down from the top right corner, tap Game Overlay, then "
+            "Controls.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Measure the delay from the PC to your ear.")
     parser.add_argument("--list-mics", action="store_true", help="show the microphones and exit")
     parser.add_argument("--mic", type=int, help="number from --list-mics (default: Windows' own)")
     parser.add_argument("--compare", action="store_true",
                         help="switch the iPhone between its Bluetooth modes and compare them")
-    parser.add_argument("--port", type=int, default=8080, help="of server.py, for --compare")
+    parser.add_argument("--game", action="store_true",
+                        help="measure before and after you open a game on the iPhone (Game Mode)")
+    parser.add_argument("--port", type=int, default=8080,
+                        help="of server.py, for --game and --compare")
     args = parser.parse_args()
 
     mics = wasapi.list_devices(_RECORDING)
@@ -341,6 +394,15 @@ def main() -> None:
     print(f"Listening with {wasapi._device_name(mic)}.")
     if windows_queue._is_playing(wasapi.describe_device()[0]):
         print("Something else is playing on this PC. Pause it, or it may drown the chirps.")
+    if args.game:
+        print("Hold one AirPod against it and keep still. This takes up to 2 minutes.", flush=True)
+        switch_phone(args.port, "report")  # says so now if no phone is listening
+        try:
+            result = game(lambda: _open_mic(mic), lambda: switch_phone(args.port, "report"))
+        finally:
+            _release(mic)
+        print(game_verdict(*result))
+        return
     if args.compare:
         print("Hold one AirPod against it and keep still for 80 seconds...", flush=True)
         try:

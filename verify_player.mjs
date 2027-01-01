@@ -10,6 +10,7 @@ import { Worker, isMainThread, parentPort } from "node:worker_threads";
 
 const RATE = 48000;
 const SECONDS = 30;
+const EVENT_AT = 15000;          // ms: when the special thing of a check happens
 const LOWEST = { minTargetMs: 1.5, maxTargetMs: 60 };
 const HEADER = 20;
 const FEWER_GAPS = { minTargetMs: 60, maxTargetMs: 150 };
@@ -35,7 +36,7 @@ function random(seed) {
   };
 }
 
-function arrivals(net, seed, driftPpm, packet, burst) {
+function arrivals(net, seed, driftPpm, packet, burst, slowerMs) {
   const chance = random(seed);
   const stallChance = random(seed + 99);
   const stalls = [];
@@ -51,6 +52,7 @@ function arrivals(net, seed, driftPpm, packet, burst) {
     const recorded = net.trace && net.trace[i % net.trace.length];
     if (net.trace ? recorded === null : chance() < (net.loss || 0)) continue;
     let at = sent + (net.trace ? recorded / 10 : net.base - Math.log(1 - chance()) * net.jitter);
+    if (sent > EVENT_AT) at += slowerMs;
     for (const [from, to] of stalls) if (at >= from && at < to) at = to;
     last = Math.max(last, at);
     packets.push({ frame: i * packet, at: last });
@@ -61,7 +63,7 @@ function arrivals(net, seed, driftPpm, packet, burst) {
 function play({
   net, seed = 1, mode = LOWEST, driftPpm = 0, block = 256, sine = false, freezeMs = 0,
   packet = 128, burst = 1, stallMs = 0, clockStepMs = 0, growBlock = 0, newMode = null,
-  safari = false,
+  safari = false, earShiftMs = 0, slowerMs = 0,
 }) {
   let Player;
   let wall = 0;
@@ -82,7 +84,7 @@ function play({
   const value = sine
     ? (n) => Math.round(16000 * Math.sin((2 * Math.PI * 440 * n) / RATE))
     : (n) => (n % 65536) - 32768;
-  const packets = arrivals(net, seed, driftPpm, packet, burst);
+  const packets = arrivals(net, seed, driftPpm, packet, burst, slowerMs);
   const delays = [];
   let next = 0;
   let silent = 0;
@@ -91,7 +93,16 @@ function play({
   let last = null;
   let stuck = 0;
   let modeSent = false;
-  const eventAt = 15000;
+  const before = [];
+  const after = [];
+  const eventAt = EVENT_AT;
+  // Game Mode takes `earShiftMs` out of the way to the AirPods by playing 10 % faster
+  // until they are gone, and puts them back by playing slower. This is how far the
+  // audio clock has run ahead of real time.
+  const ahead = (ms) => {
+    const since = Math.max(0, ms - eventAt);
+    return earShiftMs > 0 ? Math.min(earShiftMs, since - since / 1.1) : Math.max(earShiftMs, since - since / 0.9);
+  };
   for (let ms = 0; ms < SECONDS * 1000; ms += (block * 1000) / RATE) {
     if (growBlock && ms > eventAt) block = growBlock;
     // A freeze stops the phone's audio clock while packets keep coming.
@@ -99,7 +110,7 @@ function play({
     if (frozen && ms < eventAt + freezeMs) continue;
     // In a stall the thread is only late: blocks are made up for afterwards.
     const held = stallMs && ms > eventAt && ms < eventAt + stallMs;
-    const clock = held ? eventAt + stallMs : ms;
+    const clock = held ? eventAt + stallMs : ms - ahead(ms);
     wall = Math.floor(clock) - (ms > eventAt ? clockStepMs : 0);
     if (newMode && !modeSent && ms > eventAt) {
       modeSent = true;
@@ -136,9 +147,10 @@ function play({
           largestStep = Math.max(largestStep, Math.abs(x - previous));
           if (x === 0 && previous === 0) silent += 1;
           else if (!sine && ms > 3000) {
-            const now = (ms * RATE) / 1000 + q + k;
+            const now = ((ms - ahead(ms)) * RATE) / 1000 + q + k;
             const late = (((now - Math.round(x * 32768) - 32768) % 65536) + 65536) % 65536;
             if (late < RATE * 0.4) delays.push((late * 1000) / RATE);
+            if (k === 0) (ms < eventAt ? before : after).push([ms - eventAt, (late * 1000) / RATE]);
           }
         }
         previous = x;
@@ -151,11 +163,20 @@ function play({
     player.port.sent.length = 0;
   }
   delays.sort((a, b) => a - b);
+  // How long after the event the delay stays more than 5 ms above what it was before,
+  // looking at a quarter of a second at a time: repeated sound reads as late sound.
+  const middle = (part) => part.map(([, late]) => late).sort((a, b) => a - b)[part.length >> 1];
+  let settledAt = 0;
+  for (let from = 0; from < SECONDS * 1000 - EVENT_AT; from += 250) {
+    const part = after.filter(([ms]) => ms >= from && ms < from + 250);
+    if (!part.length || middle(part) > middle(before) + 5) settledAt = from + 250;
+  }
   return {
     delay: delays[Math.floor(delays.length / 2)],
     p95: delays[Math.floor(delays.length * 0.95)],
     silencePerMinute: ((silent * 1000) / RATE) * (60 / SECONDS),
     largestStep,
+    settledAt,
     stuck,
     stuckError: Math.abs(stuck - stallMs),
     ...last,
@@ -197,6 +218,14 @@ for (const stallMs of [60, 100, 200, 350]) {
 }
 // Those 2 s are lost whatever we do. Only the new start after them may add silence.
 check("audio thread 2 s late", { net: CALM, stallMs: 2000 }, { delay: 18, silencePerMinute: 4600, stuckError: 12 });
+// Measured by others on a Mac: Game Mode brings AirPods from 151 to 60 ms.
+const GAME_MODE_MS = 90;
+for (const [name, net] of [["recorded", RECORDED], ["typical", TYPICAL]]) {
+  check(`${name}, Game Mode turns on`, { net, earShiftMs: GAME_MODE_MS }, { delay: net === TYPICAL ? 25 : 18, silencePerMinute: 60, patchedMs: 700, stuck: 25 });
+  check(`${name}, Game Mode turns off`, { net, earShiftMs: -GAME_MODE_MS }, { delay: net === TYPICAL ? 26 : 19, silencePerMinute: 60, patchedMs: 400, stuck: 25 });
+}
+check("recorded, Game Mode: how long late", { net: RECORDED, earShiftMs: GAME_MODE_MS }, { settledAt: 3000 });
+check("WiFi becomes 40 ms slower", { net: CALM, slowerMs: 40 }, { silencePerMinute: 60, patchedMs: 250 });
 // The page acts on 30 ms stuck, so these two must stay below that.
 check("phone clock set back 50 ms", { net: CALM, clockStepMs: 50 }, { delay: 18, silencePerMinute: 20, stuck: 25 });
 check("sound blocks grow to 43 ms", { net: CALM, growBlock: 2048 }, { silencePerMinute: 400, patchedMs: 400, stuck: 25 });
@@ -205,6 +234,7 @@ check("sine, recorded home WiFi", { net: RECORDED, sine: true }, { largestStep: 
 check("sine, typical", { net: TYPICAL, sine: true }, { largestStep: 0.06 });
 check("sine, bad", { net: BAD, sine: true }, { largestStep: 0.06 });
 check("sine, frozen for 200 ms", { net: CALM, sine: true, freezeMs: 200 }, { largestStep: 0.06 });
+check("sine, Game Mode turns on", { net: RECORDED, sine: true, earShiftMs: GAME_MODE_MS }, { largestStep: 0.06 });
 check("sine, mode changed while playing", { net: CALM, sine: true, newMode: FEWER_GAPS }, { largestStep: 0.06, silencePerMinute: 0 });
 
 // The checks do not depend on each other, so a few run side by side.

@@ -177,6 +177,11 @@ default ~15.6 ms timer granularity exceeds the scheduler's grace window.
   sound. Waiting for at least 99.5 % of the packets, as before, cost 9 ms more on the
   recorded WiFi and did not sound cleaner. Do not write received sound into frames
   already final.
+- **`base` rises at once when every packet of 50 ms came late** (`later` in
+  `measure()`). Waiting for the 2 to 4 s minimum to forget cost 2.7 s of silence and
+  then 10 s of extra delay when the audio clock runs ahead. That is how macOS takes out
+  Game Mode's delay (it plays 10 % faster until it is gone), and most likely iOS too.
+  Counted in waiting time, because packets that were held up arrive in one go.
 - `base` may fall only 3 ms at once, unless early packets keep coming for 150 ms
   (`measure()`). After a held-up audio thread it otherwise drops a little with every
   packet, and the player patches for seconds.
@@ -206,11 +211,13 @@ default ~15.6 ms timer granularity exceeds the scheduler's grace window.
   trust `outputLatency` here, only `measure_ear.py --compare`. The price is mono at 24 kHz
   or less. If the number iOS reports does not move, HFP did not start, and the next thing
   to try is `getUserMedia`, which may also move the sound to the phone's speaker.
-- **Open lead: iOS Game Mode.** Apple says it lowers AirPods' delay; how much is not
-  published. It turns on only for a full-screen app marked as a game (`Info.plist`:
-  games category, `LSSupportsGameMode`, before iOS 18.6 `GCSupportsGameMode`), never
-  for Safari. On macOS it switches `bluetoothd` itself, so it may well cover the sound
-  of other apps. Not confirmed for iOS. WebKit lets Web Audio go on in the background
-  when `audioSession.type` is `playback` (bug 261554, fixed in 2024), and that type does
-  not mix: a game with a non-mixing audio session interrupts the page. Measure with
-  `measure_ear.py`, page in front against game in front, before building an app for it.
+- **Open lead: iOS Game Mode, worth about 90 ms.** On macOS `bluetoothd` logs AirPods
+  going from 151 to 60 ms when it turns on, also for sound that is not the game's
+  (Apple forum thread 764070). Apple publishes no number, and iOS is not measured. It
+  turns on only for a full-screen app marked as a game (`Info.plist`: games category,
+  `LSSupportsGameMode`, before iOS 18.6 `GCSupportsGameMode`), never for Safari. So
+  `measure_ear.py --game` lets a person open one over the page. PPSSPP fits: free, asks
+  for Game Mode, and mixes with other sound by default (its `ios/PPSSPP-Info.plist`,
+  `DefaultAudioMixWithOthers`). A game that does not mix interrupts the page, whose type
+  `playback` goes on in the background (WebKit bug 261554, fixed in 2024). Only if this
+  works is an own app, which is not needed for the test, worth building.

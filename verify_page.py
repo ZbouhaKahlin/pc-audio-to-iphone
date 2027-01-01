@@ -353,6 +353,7 @@ def check_modes(browser, server: Server) -> None:
     page.press()
     page.until(PLAYING)
     answers = [ask("play-and-record"), ask("own")]
+    check("the PC can ask without changing anything", ask("report") == kind() == "playback", kind())
     check("the PC can switch the mode and back", answers == ["play-and-record", "playback"], answers)
     page.page.click("#bluetooth")
     check("the button switches it too", kind() == "play-and-record", kind())
