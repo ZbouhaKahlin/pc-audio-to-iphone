@@ -10,6 +10,9 @@ __pycache__/
 .mic-cert.pem
 .mic-key.pem
 
+# The secret part of this PC's link, with --private
+.link-key
+
 # Local agent tooling / editor state — not part of the app
 .agents/
 .atelier/

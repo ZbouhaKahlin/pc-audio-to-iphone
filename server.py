@@ -15,15 +15,18 @@ Usage:
     python server.py --device 1      # always capture this one
     python server.py --port 9000     # serve on port 9000 (default 8080)
     python server.py --normal-engine # if the PC's own sound crackles while streaming
+    python server.py --private       # only who has the link of this PC can listen
 """
 
 import argparse
 import asyncio
 import contextvars
 import fractions
+import hmac
 import json
 import logging
 import re
+import secrets
 import socket
 import ssl
 import struct
@@ -32,6 +35,7 @@ import time
 from collections import deque
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlsplit
 
 import aioice.ice
 import ifaddr
@@ -45,11 +49,14 @@ from aiortc import (
 from aiortc.mediastreams import MediaStreamError
 from av import AudioFrame
 
+import qr
 from wasapi_loopback import CHANNELS, FRAME_BYTES, RATE, LoopbackStream, describe_device, list_devices
 from windows_queue import set_queue
 
 ROOT = Path(__file__).parent
+KEY_FILE = ROOT / ".link-key"
 DEFAULT_PORT = 8080
+NOBODY_CAME_S = 60  # then say what usually keeps a phone away
 
 # One wire packet: a 20-byte header, then interleaved s16le samples.
 #   float64  position of its first new sample in the stream, counted in frames
@@ -246,20 +253,72 @@ def _static(name: str) -> web.FileResponse:
 
 
 async def index(request: web.Request) -> web.FileResponse:
-    return _static("index.html")
+    response = _static("index.html")
+    if key := request.app["key"]:
+        # From here on the phone brings the key along by itself, with every request.
+        response.set_cookie("key", key, max_age=400 * 86400, httponly=True,
+                            samesite="Strict", secure=request.secure)
+    return response
 
 
 async def pcm_player_worklet(request: web.Request) -> web.FileResponse:
     return _static("pcm-player-worklet.js")
 
 
-def _pong(text: str) -> str | None:
-    """Answer a client's ping with our clock, so it can work out the real delay."""
+@web.middleware
+async def guard(request: web.Request, handler) -> web.StreamResponse:
+    """Only our own page may connect. A phone that has accepted our certificate would
+    otherwise let any website it visits listen to this PC."""
+    origin = request.headers.get("Origin")
+    if origin and urlsplit(origin).netloc != request.host:
+        raise web.HTTPForbidden(text="Only this PC's own page can connect.")
+    key = request.app["key"]
+    given = request.query.get("key") or request.cookies.get("key", "")
+    if key and not hmac.compare_digest(given.encode(), key.encode()):
+        raise web.HTTPForbidden(
+            text="<!doctype html><meta name=viewport content='width=device-width'>"
+                 "<body style='background:#000;color:#fff;font:18px system-ui;padding:2em'>"
+                 "This PC only lets in who has its link. Scan the code in its window.",
+            content_type="text/html")
+    if request.remote not in request.app["own_addresses"]:
+        request.app["visited"].set()
+    return await handler(request)
+
+
+def _answer(app: web.Application, text: str) -> str | None:
+    """What to send back for a client's message: our clock for a ping, so that it can
+    work out the real delay. Its other message is the result of /audio-session."""
     try:
-        sent_at = json.loads(text)["ping"]
+        message = json.loads(text)
+        if "audioSession" in message:
+            if app["session_report"] and not app["session_report"].done():
+                app["session_report"].set_result(message)
+            return None
+        sent_at = message["ping"]
     except (ValueError, KeyError, TypeError):
         return None
     return json.dumps({"pong": sent_at, "now": pc_clock_ms()})
+
+
+async def audio_session(request: web.Request) -> web.Response:
+    """For measure_ear.py: switch how the phone sends sound to the AirPods, and say
+    what the phone made of it. See BLUETOOTH MODES in index.html."""
+    app = request.app
+    if request.remote not in app["own_addresses"]:
+        raise web.HTTPForbidden(text="Only from this PC.")
+    wanted = str((await request.json())["type"])
+    if len(app["pages"]) != 1:
+        raise web.HTTPConflict(text=f"{len(app['pages'])} phones are listening, it must be one.")
+    if app["session_report"]:
+        raise web.HTTPConflict(text="Another measurement is running.")
+    app["session_report"] = asyncio.get_running_loop().create_future()
+    try:
+        next(iter(app["pages"]))(json.dumps({"audioSession": wanted}))
+        return web.json_response(await asyncio.wait_for(app["session_report"], 8))
+    except asyncio.TimeoutError:
+        raise web.HTTPGatewayTimeout(text="The phone did not answer.")
+    finally:
+        app["session_report"] = None
 
 
 async def pcm(request: web.Request) -> web.WebSocketResponse:
@@ -276,7 +335,12 @@ async def pcm(request: web.Request) -> web.WebSocketResponse:
         raw_socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
 
     waiting: deque[bytes] = deque()
+    orders: deque[str] = deque()
     wake = asyncio.Event()
+
+    def tell(text: str) -> None:
+        orders.append(text)
+        wake.set()
 
     def on_packet(packet: bytes) -> None:
         waiting.append(packet)
@@ -288,6 +352,8 @@ async def pcm(request: web.Request) -> web.WebSocketResponse:
         while True:
             await wake.wait()
             wake.clear()
+            while orders:
+                await ws.send_str(orders.popleft())
             while waiting:
                 await ws.send_bytes(waiting.popleft())
 
@@ -297,14 +363,16 @@ async def pcm(request: web.Request) -> web.WebSocketResponse:
     try:
         await ws.send_json(PCM_CONFIG)
         capture.subscribe(on_packet)
+        request.app["pages"].add(tell)
         sender = asyncio.create_task(send_audio())
         async for message in ws:
-            if message.type == WSMsgType.TEXT and (answer := _pong(message.data)):
+            if message.type == WSMsgType.TEXT and (answer := _answer(request.app, message.data)):
                 await ws.send_str(answer)
     except (ConnectionError, RuntimeError):
         log.debug("WebSocket client disconnected during send", exc_info=True)
     finally:
         capture.unsubscribe(on_packet)
+        request.app["pages"].discard(tell)
         request.app["websockets"].discard(ws)
         if sender:
             sender.cancel()
@@ -436,8 +504,12 @@ async def _stream_pcm_data_channel(app: web.Application, pc: RTCPeerConnection, 
 
     @channel.on("message")
     def on_message(message) -> None:
-        if isinstance(message, str) and channel.readyState == "open" and (answer := _pong(message)):
-            channel.send(answer)
+        if isinstance(message, str) and (answer := _answer(app, message)):
+            tell(answer)
+
+    def tell(text: str) -> None:
+        if channel.readyState == "open":
+            channel.send(text)
 
     @channel.on("close")
     def on_close() -> None:
@@ -449,10 +521,12 @@ async def _stream_pcm_data_channel(app: web.Application, pc: RTCPeerConnection, 
         if channel.readyState == "open":
             log.info("Data channel open")
             capture.subscribe(on_packet)
+            app["pages"].add(tell)
             await closed.wait()
             remote_closed = True
     finally:
         capture.unsubscribe(on_packet)
+        app["pages"].discard(tell)
         if remote_closed:
             cleanup = asyncio.create_task(_close_pcm_peer_after_remote_grace(app, pc))
             _track_pcm_task(app, cleanup, "Delayed PCM peer cleanup")
@@ -692,14 +766,35 @@ async def on_shutdown(app: web.Application) -> None:
         app["capture"].stop()
 
 
-def print_banner(device_name: str, port: int, scheme: str) -> None:
+def link_key() -> str:
+    """The secret part of this PC's private link. Kept, so that a saved link stays good."""
+    try:
+        if key := KEY_FILE.read_text().strip():
+            return key
+    except OSError:
+        pass
+    # No letters that look alike: somebody may have to type it.
+    key = "".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(10))
+    KEY_FILE.write_text(key)
+    return key
+
+
+def print_banner(device_name: str, port: int, scheme: str, key: str | None) -> None:
     primary, *others = get_all_ipv4()
+    end = f":{port}" + (f"/?key={key}" if key else "")
     print()
     print("=" * 66)
     print(f"  PC audio  : {device_name}")
     print("-" * 66)
-    print("  Open in Safari on your iPhone, then tap Start:")
-    print(f"      {scheme}://{primary}:{port}")
+    if sys.stdout.isatty():
+        print("  Point your iPhone's camera at this code and tap the link:")
+        print()
+        print("\n".join("      " + line for line in qr.console(f"{scheme}://{primary}{end}").split("\n")))
+        print()
+        print("  Or open this address in Safari. Then tap Start:")
+    else:
+        print("  Open in Safari on your iPhone, then tap Start:")
+    print(f"      {scheme}://{primary}{end}")
     if scheme == "https":
         print("      → accept the certificate warning once (self-signed; it lets the")
         print("        page keep your iPhone's screen awake during playback)")
@@ -709,11 +804,27 @@ def print_banner(device_name: str, port: int, scheme: str) -> None:
     if others:
         print("  Other network IPs, if that doesn't load:")
         for ip in others:
-            print(f"      {scheme}://{ip}:{port}")
+            print(f"      {scheme}://{ip}{end}")
     print("=" * 66)
-    print("  If Windows Firewall prompts, ALLOW Python on private networks,")
-    print("  otherwise the phone cannot reach this server.")
+    print("  If the Windows Firewall asks, click ALLOW, otherwise the phone cannot")
+    print("  reach this PC.")
+    if key:
+        print("  Private: only who has this link can listen.")
     print(flush=True)
+
+
+async def explain_when_nobody_comes(visited: asyncio.Event) -> None:
+    """Without this, a phone that cannot get through leaves no trace on this side."""
+    try:
+        await asyncio.wait_for(visited.wait(), NOBODY_CAME_S)
+    except asyncio.TimeoutError:
+        print("  No phone has opened the page yet. If yours cannot load it:")
+        print("   - Is it on the same network as this PC, with its VPN and mobile data off?")
+        print("   - Windows Security > Firewall & network protection > Allow an app through")
+        print("     firewall: tick Python, for Private and for Public. Windows often calls")
+        print("     a home network public.")
+        print("   - Try the other addresses above, if there are any.")
+        print(flush=True)
 
 
 async def run_servers(app: web.Application, port: int, device_name: str, force_http: bool = False) -> None:
@@ -741,11 +852,13 @@ async def run_servers(app: web.Application, port: int, device_name: str, force_h
             ssl_ctx = None
 
     await web.TCPSite(runner, "0.0.0.0", port, ssl_context=ssl_ctx).start()
-    print_banner(device_name, port, scheme)
+    print_banner(device_name, port, scheme, app["key"])
+    hint = asyncio.create_task(explain_when_nobody_comes(app["visited"]))
     try:
         while True:  # until Ctrl+C, which Windows only notices when we wake up
             await asyncio.sleep(0.5)
     finally:
+        hint.cancel()
         await runner.cleanup()  # fires on_shutdown
 
 
@@ -768,6 +881,17 @@ def choose_device(index: int | None) -> tuple[str | None, str]:
         raise SystemExit(f"Windows has no usable output device. Enable one first. ({error})")
 
 
+def check_port(port: int) -> None:
+    """Before anything else touches the PC's sound."""
+    with socket.socket() as probe:
+        try:
+            probe.bind(("0.0.0.0", port))
+        except OSError:
+            raise SystemExit(
+                f"Port {port} is taken. Most likely this program already runs in another window: "
+                f"use that one, or close it. To run a second one, add --port {port + 1}.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Stream Windows system audio via low-latency PCM with WebRTC fallback."
@@ -783,7 +907,11 @@ def main() -> None:
     parser.add_argument("--http", action="store_true",
                         help="serve plain HTTP instead of HTTPS (on a phone LAN URL this disables "
                              "AudioWorklet PCM and screen wake-lock, so playback uses WebRTC fallback)")
+    parser.add_argument("--private", action="store_true",
+                        help="let in only who has this PC's link, which then holds a secret key")
     args = parser.parse_args()
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="replace")  # a log file may not know every character
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
@@ -791,10 +919,16 @@ def main() -> None:
         print_devices()
         return
 
+    check_port(args.port)
     device_id, device_name = choose_device(args.device)
     set_queue(device_id, short=not args.normal_engine)
     tune_windows_scheduling()
-    app = web.Application()
+    app = web.Application(middlewares=[guard])
+    app["key"] = link_key() if args.private else None
+    app["own_addresses"] = {"127.0.0.1", *get_all_ipv4()}
+    app["visited"] = asyncio.Event()
+    app["pages"] = set()  # how to send text to each page that is listening
+    app["session_report"] = None
     app["pcs"] = set()
     app["websockets"] = set()
     app["pcm_data_tasks"] = set()
@@ -803,6 +937,7 @@ def main() -> None:
     app.router.add_get("/pcm", pcm)
     app.router.add_post("/pcm-offer", pcm_offer)
     app.router.add_post("/offer", offer)
+    app.router.add_post("/audio-session", audio_session)
     app.on_startup.append(make_on_startup(device_id, not args.normal_engine))
     app.on_shutdown.append(on_shutdown)
     # Windows' default loop never reports a UDP socket as closed when a send was

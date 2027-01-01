@@ -9,6 +9,7 @@ microphone.
     2. Hold one AirPod against the PC's microphone.
     3. python measure_ear.py            (about 20 seconds)
 
+    python measure_ear.py --compare     # which Bluetooth mode is fastest (80 seconds)
     python measure_ear.py --list-mics   # names of the microphones
     python measure_ear.py --mic 1       # use another one than Windows' default
 
@@ -20,14 +21,20 @@ away. Nothing is saved or sent.
 import argparse
 import array
 import ctypes as C
+import json
 import math
 import random
+import ssl
 import statistics
 import threading
 import time
+import urllib.error
+import urllib.request
 from operator import mul
+from pathlib import Path
 
 import wasapi_loopback as wasapi
+import windows_queue
 from wasapi_loopback import _PTR, _U32, _method, _release
 
 CHIRPS = 20
@@ -36,6 +43,15 @@ LONGEST_S = 0.6                 # later than this is not looked for
 SPEAKERS_UNTIL_S = 0.05         # sooner than this is the PC's own speakers
 ECHO_S = 0.025                  # an echo comes this soon after something louder
 RATE = wasapi.RATE // 3         # for the comparison: plenty for 1.5 to 6 kHz
+# The ways a page can ask iOS for sound, see BLUETOOTH MODES in index.html. There and
+# back again, so that a delay that slowly drifts by itself favours none of them.
+MODES = {
+    "playback": "full sound (as always)",
+    "play-and-record": "call mode",
+    "ambient": "full sound, other iOS path",
+}
+ROUNDS = [*MODES, *reversed(MODES)]
+ROUND_CHIRPS = 10
 _RECORDING = 1
 _RAW = 1                        # AUDCLNT_STREAMOPTIONS_RAW
 
@@ -50,7 +66,7 @@ def chirp(rate: int, level: float = 1.0) -> list[float]:
     ]
 
 
-def play(times: list[float], level: float = 0.25) -> None:
+def play(times: list[float], level: float = 0.25, count: int = CHIRPS) -> None:
     """Plays the chirps on the default output. Adds the moment of each to `times`."""
     wasapi._init_com()
     wasapi._avrt.AvSetMmThreadCharacteristicsW("Pro Audio", C.byref(_U32()))
@@ -69,7 +85,7 @@ def play(times: list[float], level: float = 0.25) -> None:
         get = _method(render, 3, _U32, _PTR)
         put = _method(render, 4, _U32, _U32)
         started, due, left = False, time.perf_counter() + 1, b""
-        while len(times) < CHIRPS or time.perf_counter() < due:
+        while len(times) < count or time.perf_counter() < due:
             used, buffer = _U32(), _PTR()
             padding(C.byref(used))
             free = size.value - used.value
@@ -77,7 +93,7 @@ def play(times: list[float], level: float = 0.25) -> None:
                 get(free, C.byref(buffer))
                 now = time.perf_counter()
                 C.memset(buffer, 0, free * wasapi.FRAME_BYTES)
-                if now >= due and len(times) < CHIRPS:
+                if now >= due and len(times) < count:
                     left = pcm
                     times.append(now)
                     due = now + random.uniform(*PAUSE_S)
@@ -207,14 +223,16 @@ def agree(delays: list[float | None], asked: int) -> list[float]:
     return close if len(close) >= asked / 2 else []
 
 
-def measure(open_client, level: float = 0.25) -> tuple[list[float], list[float]]:
+def measure(
+    open_client, level: float = 0.25, count: int = CHIRPS
+) -> tuple[list[float], list[float]]:
     """(delays up to the AirPod, delays up to the PC's own speakers), in seconds."""
     client = open_client()
     recording = Recording(client)
     times: list[float] = []
     try:
         recording.start()
-        play(times, level)
+        play(times, level, count)
     finally:
         recording.close()
     heard = [recording.after(t, LONGEST_S + 0.02) for t in times]
@@ -223,17 +241,84 @@ def measure(open_client, level: float = 0.25) -> tuple[list[float], list[float]]
     return agree(ear, len(times)), agree(speakers, len(times))
 
 
-def describe(delays: list[float]) -> str:
+def describe(delays: list[float], asked: int = CHIRPS) -> str:
     ms = [d * 1000 for d in delays]
     low, _, high = statistics.quantiles(ms, n=4)
     return (f"{statistics.median(ms):.0f} ms (middle half {low:.0f} to {high:.0f}, "
-            f"{len(ms)} of {CHIRPS} chirps)")
+            f"{len(ms)} of {asked} chirps)")
+
+
+def switch_phone(port: int, mode: str) -> dict:
+    """Puts the listening phone in this mode, and returns what iOS made of it."""
+    key = Path(__file__).with_name(".link-key")
+    address = f"://127.0.0.1:{port}/audio-session"
+    if key.exists():
+        address += "?key=" + key.read_text().strip()
+    body = json.dumps({"type": mode}).encode()
+    for scheme in ("https", "http"):
+        try:
+            with urllib.request.urlopen(
+                scheme + address, body, timeout=10, context=ssl._create_unverified_context()
+            ) as answer:
+                return json.load(answer)
+        except urllib.error.HTTPError as error:
+            raise SystemExit(f"The server says: {error.read().decode()}") from None
+        except OSError:
+            continue
+    raise SystemExit(f"Cannot reach server.py on port {port}. Start it, open the page on the "
+                     "phone and tap START first.")
+
+
+def compare(open_client, switch, level: float = 0.25) -> dict[str, list[list[float]]]:
+    """Per mode, the delays up to the AirPod of each of its rounds."""
+    found: dict[str, list[list[float]]] = {mode: [] for mode in MODES}
+    try:
+        for number, mode in enumerate(ROUNDS, 1):
+            phone = switch(mode)
+            if phone["audioSession"] != mode:
+                raise SystemExit("This phone's browser cannot switch. It takes an iPhone or iPad "
+                                 "with iOS 16.4 or later.")
+            ear, _speakers = measure(open_client, level, ROUND_CHIRPS)
+            found[mode].append(ear)
+            heard = describe(ear, ROUND_CHIRPS) if ear else "not heard"
+            print(f"  {number} of {len(ROUNDS)}  {MODES[mode]:27} {heard}; "
+                  f"iOS itself says {phone['reportedMs']:.0f} ms", flush=True)
+    finally:
+        switch("own")
+    return found
+
+
+def verdict(found: dict[str, list[list[float]]]) -> str:
+    """What the comparison means, in one or two sentences."""
+    middle = {
+        mode: [statistics.median(ear) * 1000 for ear in rounds if ear]
+        for mode, rounds in found.items()
+    }
+    if len(middle["playback"]) < 2:
+        return ("The AirPod was not heard well enough to compare. Hold it closer to the "
+                "microphone, turn the phone up, and try again.")
+    usual = statistics.fmean(middle["playback"])
+    # Two rounds of the same mode differ by this much without any reason.
+    noise = max(3.0, *(max(ms) - min(ms) for ms in middle.values() if ms))
+    lines = []
+    for mode in list(MODES)[1:]:
+        if len(middle[mode]) < 2:
+            lines.append(f"{MODES[mode]}: not heard in every round, so no result.")
+            continue
+        gain = usual - statistics.fmean(middle[mode])
+        size = f"{abs(gain):.0f} ms {'faster' if gain > 0 else 'slower'} than full sound"
+        lines.append(f"{MODES[mode]}: " + (
+            size if abs(gain) > noise else f"no clear difference (rounds vary by {noise:.0f} ms)") + ".")
+    return "\n".join(lines)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Measure the delay from the PC to your ear.")
     parser.add_argument("--list-mics", action="store_true", help="show the microphones and exit")
     parser.add_argument("--mic", type=int, help="number from --list-mics (default: Windows' own)")
+    parser.add_argument("--compare", action="store_true",
+                        help="switch the iPhone between its Bluetooth modes and compare them")
+    parser.add_argument("--port", type=int, default=8080, help="of server.py, for --compare")
     args = parser.parse_args()
 
     mics = wasapi.list_devices(_RECORDING)
@@ -248,6 +333,16 @@ def main() -> None:
     except OSError:
         raise SystemExit("No microphone found. Plug one in and try again.") from None
     print(f"Listening with {wasapi._device_name(mic)}.")
+    if windows_queue._is_playing(wasapi.describe_device()[0]):
+        print("Something else is playing on this PC. Pause it, or it may drown the chirps.")
+    if args.compare:
+        print("Hold one AirPod against it and keep still for 80 seconds...", flush=True)
+        try:
+            found = compare(lambda: _open_mic(mic), lambda mode: switch_phone(args.port, mode))
+        finally:
+            _release(mic)
+        print(verdict(found))
+        return
     print("Hold one AirPod against it and keep still for 20 seconds...", flush=True)
     try:
         ear, speakers = measure(lambda: _open_mic(mic))

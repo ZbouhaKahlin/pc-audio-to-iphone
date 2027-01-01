@@ -27,16 +27,19 @@
     touch-action: manipulation;
   }
   #start:disabled { background: #000; color: #fff; opacity: 0.4; }
+  #start.quiet { background: #000; color: #fff; }
   #status { margin-top: 2.2rem; min-height: 1.4em; color: #fff; font-size: 1rem; }
   #delay { margin: 0.5rem 0 0; min-height: 1.4em; font-size: 1rem; font-variant-numeric: tabular-nums; }
   #stats {
     margin-top: 0.5rem; min-height: 1.2em; color: #fff; opacity: 0.45;
     font-size: 0.85rem; font-variant-numeric: tabular-nums;
   }
-  #mode {
-    margin-top: 1.4rem; padding: 0.7em 1.2em; border: 1px solid #fff; border-radius: 999px;
+  .choice {
+    display: block; margin: 1.4rem auto 0; padding: 0.7em 1.2em; border: 1px solid #fff; border-radius: 999px;
     background: #000; color: #fff; opacity: 0.6; font-size: 0.85rem; touch-action: manipulation;
   }
+  .choice + .choice { margin-top: 0.7rem; }
+  .choice[hidden] { display: none; }
 </style>
 </head>
 <body>
@@ -47,7 +50,8 @@
   <p id="status">Tap Start to connect</p>
   <p id="delay"></p>
   <p id="stats"></p>
-  <button id="mode"></button>
+  <button id="mode" class="choice"></button>
+  <button id="bluetooth" class="choice" hidden></button>
   <!-- playsinline + autoplay: sound still only starts after the user-gesture
        unlock performed inside the Start click handler (iOS Safari policy). -->
   <audio id="player" autoplay playsinline></audio>
@@ -57,6 +61,7 @@
 "use strict";
 const startBtn = document.getElementById("start");
 const modeBtn = document.getElementById("mode");
+const bluetoothBtn = document.getElementById("bluetooth");
 const statusEl = document.getElementById("status");
 const delayEl = document.getElementById("delay");
 const statsEl = document.getElementById("stats");
@@ -69,29 +74,60 @@ const SETUP_TIMEOUT_MS = 6000;
 const IS_WEBKIT = (navigator.vendor || "").startsWith("Apple");
 const STUCK_MS = 30;            // hidden Safari delay worth repairing
 const MAX_REPAIRS_PER_MINUTE = 4;
+const RETRY_MS = 1000;
+const GIVE_UP_MS = 5 * 60000;   // the screen stays on while we keep trying
+const SILENT_TICKS = 40;        // 4 s without a single message: the PC is gone
 const LOWEST_DELAY = { minTargetMs: 1.5, maxTargetMs: 60 };
 const FEWER_GAPS = { minTargetMs: 60, maxTargetMs: 150 };
 
 let runId = 0;
 let sessionActive = false;
+let startedAt = 0;
 let wakeLock = null;
 let wakeLockRequest = null;
 
 function setStatus(text) { statusEl.textContent = text; }
+
+// START, and while listening STOP, unless the phone needs a tap for something else.
+function showButton(label) {
+  startBtn.textContent = label;
+  startBtn.classList.toggle("quiet", label === "STOP");
+}
 
 function endSession(text) {
   sessionActive = false;
   runId += 1;
   stopEverything();
   releaseWakeLock();
-  startBtn.textContent = "START";
+  showButton("START");
   startBtn.disabled = false;
   setStatus(text);
 }
 
 function stopEverything() {
+  if (lost) clearTimeout(lost.timer);
+  lost = null;
   closeLink();
   stopWebRtc();
+}
+
+// ------------------------------------------------------------ reconnecting
+// A connection that has played and then breaks is opened again the same way, not
+// replaced by a slower one: usually the WiFi dropped out for a moment, or the PC's
+// program was started again.
+const LOST = "Connection lost. Trying again…";
+let lost = null;                // { since, open, timer } until something plays again
+
+function reconnect(run, open) {
+  if (!lost) lost = { since: performance.now() };
+  if (performance.now() - lost.since > GIVE_UP_MS) {
+    endSession("The PC did not come back. Tap Start to try again.");
+    return;
+  }
+  lost.open = () => { if (run === runId) open(run); };
+  clearTimeout(lost.timer);
+  lost.timer = setTimeout(lost.open, RETRY_MS);
+  setStatus(LOST);
 }
 
 // --------------------------------------------------------------- wake lock
@@ -135,8 +171,49 @@ let rateStep = 0;
 let repairs = [];
 let streamConfig = null;        // last config, given to every new output
 
-// "playback" ignores the silent switch and may keep playing in the background.
-try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (e) {}
+// BLUETOOTH MODES. iOS sends sound to AirPods in one of two ways, and the type of
+// the page's audio session decides which:
+//   "playback"         the music mode: full quality stereo. It also ignores the
+//                      silent switch and may keep playing in the background.
+//   "play-and-record"  the mode for calls: mono and duller, made for less delay. This
+//                      page asks for no microphone and never listens.
+// How much faster calls are on real AirPods: measure_ear.py --compare.
+const audioSession = navigator.audioSession || null;
+
+function setAudioSession(type) {
+  try { if (audioSession) audioSession.type = type; } catch (e) {}
+}
+
+function callMode() {
+  try { return localStorage.getItem("callMode") === "1"; } catch (e) { return false; }
+}
+
+function showBluetooth() {
+  bluetoothBtn.hidden = !(audioSession && navigator.maxTouchPoints > 0);
+  bluetoothBtn.textContent = callMode() ? "AirPods: call mode (test)" : "AirPods: full sound";
+  setAudioSession(callMode() ? "play-and-record" : "playback");
+}
+
+bluetoothBtn.addEventListener("click", () => {
+  try { localStorage.setItem("callMode", callMode() ? "0" : "1"); } catch (e) {}
+  showBluetooth();
+});
+showBluetooth();                // before the first output exists
+
+// measure_ear.py asks for a mode, or with "own" for the one chosen here. The answer
+// says what iOS made of it, once the AirPods had time to switch.
+function tryAudioSession(type) {
+  const asked = link;
+  if (type === "own") showBluetooth();
+  else setAudioSession(type);
+  setTimeout(() => {
+    if (link !== asked) return;
+    link.send(JSON.stringify({
+      audioSession: audioSession ? audioSession.type : null,
+      reportedMs: output ? (output.context.outputLatency || 0) * 1000 : null,
+    }));
+  }, 2500);
+}
 
 async function createOutput() {
   // Safari shares one hidden output queue between contexts of equal sample
@@ -204,13 +281,16 @@ function prepareSpare() {
 function showOutputState() {
   if (pc || !link) return;      // the fallback has its own, below
   const paused = output.context.state !== "running";
-  const stuck = !paused && spare && output.repairRefused && output.stuckMs >= STUCK_MS;
-  startBtn.disabled = !paused && !stuck;
-  startBtn.textContent = paused ? "RESUME" : stuck ? "FIX DELAY" : "START";
+  const stuck = !paused && needsTapToRepair();
+  showButton(paused ? "RESUME" : stuck ? "FIX DELAY" : "STOP");
   if (paused) setStatus("Paused by the phone. Tap Resume.");
   else if (stuck) {
     setStatus("Safari is holding back " + Math.round(output.stuckMs) + " ms. Tap Fix delay.");
-  } else setStatus(link.played ? link.label : link.ready ? WAITING : "Connecting…");
+  } else setStatus(link.played ? link.label : lost ? LOST : link.ready ? WAITING : "Connecting…");
+}
+
+function needsTapToRepair() {
+  return Boolean(spare && output.repairRefused && output.stuckMs >= STUCK_MS);
 }
 
 // The phone may refuse without saying so, during a call for example. Then the
@@ -271,6 +351,7 @@ function handlePlayerMessage(from, message) {
     if (from === incoming) finishRepair(from);
     else if (from === output && !link.played) {
       link.played = true;
+      lost = null;
       showOutputState();
       prepareSpare();
     }
@@ -343,7 +424,7 @@ function openLink(run, name) {
   link = {
     run, name, streamId: streamCounter,
     label: "Playing. Keep this page open.",
-    ready: false, played: false, configured: false, pings: [],
+    ready: false, played: false, configured: false, pings: [], silentTicks: 0,
     packets: 0, countedAt: performance.now(),
     close() {}, send() {},
   };
@@ -356,21 +437,29 @@ function openLink(run, name) {
     // Ten quick pings to settle the clock offset, then one a second.
     pingCount += 1;
     if (pingCount <= 10 || pingCount % 10 === 0) ping();
+    // The PC sends all the time, silence too. Counted in ticks, not by the clock: a
+    // phone that put this page to sleep must not take the nap for a lost connection.
+    opened.silentTicks += 1;
+    if (link === opened && opened.played && opened.silentTicks > SILENT_TICKS) {
+      failLink("nothing came for 4 s");
+    }
   }, 100);
   return link;
 }
 
 function failLink(reason, skipToWebRtc) {
   if (!link) return;
-  const { run, name } = link;
+  const { run, name, played } = link;
   closeLink();
-  if (name === "UDP" && !skipToWebRtc) openWebSocket(run, reason);
+  if ((played || lost) && !skipToWebRtc) {
+    reconnect(run, name === "UDP" ? openDataChannel : openWebSocket);
+  } else if (name === "UDP" && !skipToWebRtc) openWebSocket(run, reason);
   else startWebRtc(run, reason);
 }
 
 function linkReady() {
   link.ready = true;
-  if (!link.played) setStatus(WAITING);
+  if (!link.played && !lost) setStatus(WAITING);
 }
 
 function applyConfig(config) {
@@ -388,11 +477,13 @@ function applyConfig(config) {
 }
 
 function receive(data) {
+  link.silentTicks = 0;
   if (typeof data === "string") {
     let message;
     try { message = JSON.parse(data); } catch (e) { return failLink("invalid control message"); }
     if (message.type === "config") applyConfig(message);
     else if (Number.isFinite(message.pong)) recordPong(message.pong, message.now);
+    else if (message.audioSession) tryAudioSession(message.audioSession);
     return;
   }
   if (!link.configured || !(data instanceof ArrayBuffer)) return;
@@ -426,6 +517,7 @@ async function exchangeOffer(connection, url) {
   await waitForIceGathering(connection);
   const response = await fetch(url, {
     method: "POST",
+    signal: AbortSignal.timeout ? AbortSignal.timeout(SETUP_TIMEOUT_MS) : undefined,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       sdp: connection.localDescription.sdp,
@@ -440,7 +532,7 @@ async function openDataChannel(run) {
   if (typeof window.RTCPeerConnection !== "function") return openWebSocket(run);
   const self = openLink(run, "UDP");
   const isCurrent = () => link === self && run === runId;
-  setStatus("Connecting…");
+  setStatus(lost ? LOST : "Connecting…");
   try {
     const connection = new RTCPeerConnection({ iceServers: [] });
     const channel = connection.createDataChannel("pcm", { ordered: false, maxRetransmits: 0 });
@@ -473,7 +565,7 @@ async function openDataChannel(run) {
 function openWebSocket(run, reason) {
   const self = openLink(run, "TCP");
   const isCurrent = () => link === self && run === runId;
-  setStatus("Connecting over TCP…" + (reason ? " (" + reason + ")" : ""));
+  setStatus(lost ? LOST : "Connecting over TCP…" + (reason ? " (" + reason + ")" : ""));
   try {
     const url = new URL("/pcm", window.location.href);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -499,8 +591,7 @@ let statsTimer = null;
 
 function showFallbackState() {
   if (!pc || !sessionActive || pc.connectionState !== "connected") return;
-  startBtn.disabled = !player.paused;
-  startBtn.textContent = player.paused ? "RESUME" : "START";
+  showButton(player.paused ? "RESUME" : "STOP");
   setStatus(player.paused
     ? "Paused by the phone. Tap Resume."
     : "Playing on the slower fallback. Keep this page open.");
@@ -543,9 +634,16 @@ function startWebRtcStats(connection) {
 
 async function startWebRtc(run, reason) {
   if (run !== runId || pc) return;
-  setStatus("Slower fallback, connecting…" + (reason ? " (" + reason + ")" : ""));
+  setStatus(lost ? LOST : "Slower fallback, connecting…" + (reason ? " (" + reason + ")" : ""));
+  let connection = null;
+  let worked = false;
+  const retryOr = (text) => {
+    stopWebRtc();
+    if (worked || lost) reconnect(run, startWebRtc);
+    else endSession(text);
+  };
   try {
-    const connection = new RTCPeerConnection({ iceServers: [] });
+    connection = new RTCPeerConnection({ iceServers: [] });
     pc = connection;
     const { receiver } = connection.addTransceiver("audio", { direction: "recvonly" });
     // Chrome and Firefox honor these. Safari ignores them.
@@ -561,16 +659,18 @@ async function startWebRtc(run, reason) {
     connection.onconnectionstatechange = () => {
       if (pc !== connection) return;
       if (connection.connectionState === "connected") {
+        lost = null;
+        worked = true;
         showFallbackState();
         startWebRtcStats(connection);
       } else if (["failed", "disconnected", "closed"].includes(connection.connectionState)) {
-        endSession("Disconnected. Tap Start to reconnect.");
+        retryOr("Could not connect.");
       }
     };
     const answer = await exchangeOffer(connection, "/offer");
     if (pc === connection) await connection.setRemoteDescription(answer);
   } catch (err) {
-    if (run === runId) endSession("Could not connect: " + err.message);
+    if (run === runId && pc === connection) retryOr("Could not connect: " + err.message);
   }
 }
 
@@ -592,19 +692,34 @@ modeBtn.addEventListener("click", () => {
   }
 });
 
+// While listening: resume after a call, repair a stuck output, or stop. The first
+// two need the tap itself, so nothing may be awaited before resume().
+function pressWhileActive() {
+  if (pc && pc.connectionState === "connected" && player.paused) {
+    player.play().catch(showFallbackState);
+  } else if (link && output.context.state !== "running") resumeOutput();
+  else if (link && needsTapToRepair()) repairOutput();
+  else if (performance.now() - startedAt > 800) stop();     // not a double tap on START
+}
+
+function stop() {
+  endSession("Stopped. Tap Start to listen again.");
+  // Let go of the phone's sound output. In Safari the next START gets a fresh one,
+  // because an output that was paused may come back with hidden delay.
+  if (IS_WEBKIT && spare) {
+    destroyOutput(output);
+    output = spare;
+    spare = null;
+  } else if (output) output.context.suspend().catch(() => {});
+}
+
 function start() {
-  startBtn.disabled = true;
-  // Button while playing: resume after a call, or repair a stuck output. Both
-  // need the tap itself, so nothing may be awaited before resume().
-  if (sessionActive) {
-    if (pc) player.play().catch(showFallbackState);
-    else if (output.context.state !== "running") resumeOutput();
-    else repairOutput();
-    return;
-  }
+  if (sessionActive) return pressWhileActive();
   const run = ++runId;
   sessionActive = true;
+  startedAt = performance.now();
   stopEverything();
+  showButton("STOP");
   setStatus("Connecting…");
   // Unlock the media element now, in case the WebRTC fallback needs it later.
   player.play().catch(() => {});
@@ -634,6 +749,10 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
   ensureWakeLock();
   if (!sessionActive) return;
+  if (lost && !link && !pc) {   // no need to wait for the next attempt
+    clearTimeout(lost.timer);
+    lost.open();
+  }
   if (pc) {
     if (player.paused) player.play().catch(() => {});
   } else if (output && output.context.state !== "running") resumeOutput();
