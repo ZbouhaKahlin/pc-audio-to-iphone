@@ -32,6 +32,9 @@ WASAPI loopback (ctypes) ───────────┼ fallback 1: /pcm W
   to install packages only once: a new one would have broken every existing copy.
 - `autostart.py` — `--autostart on|off`: a shortcut in the user's Startup folder, which
   starts us with the hidden `--after-sign-in` (waits for network and sound).
+- `firewall.py` — reads (never changes) the Windows Firewall rules, so that the window
+  can say why no phone gets through. It asks about the base `python.exe`: the one in
+  `.venv` only starts that, and the firewall sees the one that listens.
 - `index.html` — the receiver page: transports and their fallback order, the
   audio output and its repair, the measured delay.
 - `pcm-player-worklet.js` — the adaptive player: learns the WiFi's jitter, plays

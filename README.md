@@ -20,7 +20,7 @@ so the PC needs none.
 - **Private.** The sound goes straight from the PC to the phone inside your home
   network. No account, no cloud.
 - **Not only iPhone and AirPods.** Any phone, tablet or laptop with a modern
-  browser works, with any earphones. Several can listen at once.
+  browser works, with any earphones. Several can listen at once, tested with eight.
 - **Free for everybody,** open source under the [MIT license](LICENSE).
 
 ## Quick start, no coding needed
@@ -195,7 +195,7 @@ default output to a device with nothing attached, such as a monitor without spea
 
 | Problem | Fix |
 | --- | --- |
-| The page won't load on the phone | Same network, and no VPN on the phone? Firewall allowed, see the next line? Try the other addresses in the window. Some routers keep WiFi devices apart ("AP isolation"): turn that off. |
+| The page won't load on the phone | After a minute the window on the PC says whether the firewall is the cause. If not: same network, and no VPN on the phone? Try the other addresses in the window. Some routers keep WiFi devices apart ("AP isolation"): turn that off. |
 | I clicked Cancel in the firewall window | Windows Security → Firewall & network protection → *Allow an app through firewall* → tick Python for *Private* and *Public*. Windows often calls a home network public. Or delete the "python.exe" block rules and start again. |
 | Safari says the page isn't private | Expected. The page comes from your own PC, which makes its own certificate. Tap *Show Details → visit this website*. Without `https://` the phone does not allow the fast way of playing sound. |
 | Large delay | Look at the numbers on the page. A high `PC to phone` means WiFi trouble. If the page does not show it at all, you are on the slow fallback: open the `https://` address. If the numbers look fine but the sound is clearly later, close Safari completely and open the page again. |

@@ -48,6 +48,7 @@ def serve(arguments: list[str]) -> None:
     server.LoopbackStream = MadeUpSound
     server.set_queue = lambda *_args, **_kwargs: None
     server.choose_device = lambda _index: (None, "made-up sound")
+    server.firewall.ask = lambda *_args: None
     sys.argv = ["server.py", *arguments]
     server.main()
 

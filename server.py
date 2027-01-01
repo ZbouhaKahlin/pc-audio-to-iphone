@@ -53,6 +53,7 @@ from aiortc.mediastreams import MediaStreamError
 from av import AudioFrame
 
 import autostart
+import firewall
 import qr
 from wasapi_loopback import CHANNELS, FRAME_BYTES, RATE, LoopbackStream, describe_device, list_devices
 from windows_queue import set_queue
@@ -831,18 +832,29 @@ def print_banner(device_name: str, port: int, scheme: str, key: str | None) -> N
     print(flush=True)
 
 
-async def explain_when_nobody_comes(visited: asyncio.Event) -> None:
+async def explain_when_nobody_comes(visited: asyncio.Event, port: int) -> None:
     """Without this, a phone that cannot get through leaves no trace on this side."""
+    def show(text: str, first: str = "  ") -> None:
+        print(first + text.replace("\n", "\n" + " " * len(first)))
+
+    state = await asyncio.to_thread(firewall.ask, port)
+    if state and state["on"] and (state["all"] or state["blocked"]):  # it will not ask either
+        show(firewall.advice(state)[1])
+        print(flush=True)
     try:
         await asyncio.wait_for(visited.wait(), NOBODY_CAME_S)
+        return
     except asyncio.TimeoutError:
-        print("  No phone has opened the page yet. If yours cannot load it:")
-        print("   - Is it on the same network as this PC, with its VPN and mobile data off?")
-        print("   - Windows Security > Firewall & network protection > Allow an app through")
-        print("     firewall: tick Python, for Private and for Public. Windows often calls")
-        print("     a home network public.")
-        print("   - Try the other addresses above, if there are any.")
-        print(flush=True)
+        pass
+    certain, cause = firewall.advice(await asyncio.to_thread(firewall.ask, port))
+    print("  No phone has opened the page yet. If yours cannot load it:")
+    show(cause, "   - ")
+    if not certain:
+        show("Is the phone on the same network as this PC, with its VPN and mobile data off?", "   - ")
+        show("Try the other addresses above, if there are any.", "   - ")
+        show("Some routers keep WiFi devices apart (\"AP isolation\" or a guest network): turn that\n"
+             "off.", "   - ")
+    print(flush=True)
 
 
 async def run_servers(app: web.Application, port: int, device_name: str, force_http: bool = False) -> None:
@@ -871,7 +883,7 @@ async def run_servers(app: web.Application, port: int, device_name: str, force_h
 
     await web.TCPSite(runner, "0.0.0.0", port, ssl_context=ssl_ctx).start()
     print_banner(device_name, port, scheme, app["key"])
-    hint = asyncio.create_task(explain_when_nobody_comes(app["visited"]))
+    hint = asyncio.create_task(explain_when_nobody_comes(app["visited"], port))
     try:
         while True:  # until Ctrl+C, which Windows only notices when we wake up
             await asyncio.sleep(0.5)
