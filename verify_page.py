@@ -208,6 +208,14 @@ def check_websocket(browser, server: Server) -> None:
     check("without WebRTC: notices the loss", page.until(LOST), page.status())
     server.start()
     check("without WebRTC: plays again by itself", page.until(PLAYING), page.status())
+    page.page.evaluate("output.context.suspend()")
+    server.stop()
+    server.start()
+    page.page.wait_for_function("link && link.ready && !link.played")
+    server.freeze(True)
+    check("without WebRTC: notices a loss before the first sound too",
+          page.until("Paused", 1) and bool(page.page.wait_for_function("lost && !link", timeout=9000)))
+    server.freeze(False)
     check("without WebRTC: no script errors", not page.errors, page.errors)
     page.close()
 
@@ -252,6 +260,10 @@ def check_double_taps(browser, server: Server) -> None:
     run(TAP_TWICE)
     check("a double tap on RESUME does not stop",
           page.shows("STOP") and page.until(PLAYING, 3), page.status())
+    page.page.wait_for_timeout(900)   # a new double tap, not more of the last one
+    run(TAP_TWICE)
+    check("a double tap on STOP does not start again",
+          page.button() == "START" and page.status().startswith("Stopped"), page.status())
     check("double taps: no script errors", not page.errors, page.errors)
     page.close()
 
@@ -303,6 +315,15 @@ def check_stuck_while_lost(browser, server: Server) -> None:
     check("a stuck output is replaced during a reconnect too",
           run("output !== window.old && !incoming") and page.until(PLAYING, 3),
           run("({ swapped: output !== window.old, pending: Boolean(incoming) })"))
+    # The same with the old output silent, so that the new one is surely the first to play.
+    page.wait("spare")
+    run("output.node.port.onmessage = null; failLink('test')")
+    page.wait("link && !link.configured")
+    run("handlePlayerMessage(output, { type: 'output', stallMs: 100, burstMs: 5 })")
+    check("and when the new output plays first, the page says so", page.until(PLAYING, 6), page.status())
+    run("""spare = null; preparing = true; output.repairRefused = true; output.stuckMs = 100;
+           showOutputState(); preparing = false; prepareSpare()""")
+    check("FIX DELAY appears as soon as it can work", page.shows("FIX DELAY"), page.button())
     check("stuck while lost: no script errors", not page.errors, page.errors)
     page.close()
 

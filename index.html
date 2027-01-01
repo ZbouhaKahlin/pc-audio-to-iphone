@@ -285,6 +285,7 @@ function prepareSpare() {
   createOutput().then((created) => {
     spare = created;
     preparing = false;
+    showOutputState();          // FIX DELAY needs a spare
   }).catch(() => {
     setTimeout(() => { preparing = false; }, 5000);   // a stuck output asks again
   });
@@ -361,10 +362,12 @@ function handlePlayerMessage(from, message) {
   }
   if (!link || message.streamId !== link.streamId) return;
   if (message.type === "playing") {
+    if (from !== output && from !== incoming) return;
+    const first = !link.played;
+    link.played = true;         // whichever of the two comes first
+    lost = null;
     if (from === incoming) finishRepair(from);
-    else if (from === output && !link.played) {
-      link.played = true;
-      lost = null;
+    else if (first) {
       showOutputState();
       prepareSpare();
     }
@@ -453,7 +456,7 @@ function openLink(run, name) {
     // The PC sends all the time, silence too. Counted in ticks, not by the clock: a
     // phone that put this page to sleep must not take the nap for a lost connection.
     opened.silentTicks += 1;
-    if (link === opened && opened.played && opened.silentTicks > SILENT_TICKS) {
+    if (link === opened && opened.ready && opened.silentTicks > SILENT_TICKS) {
       failLink("nothing came for 4 s");
     }
   }, 100);
@@ -472,6 +475,7 @@ function failLink(reason, skipToWebRtc) {
 
 function linkReady() {
   link.ready = true;
+  link.silentTicks = 0;
   if (!link.played) showConnecting(WAITING);
 }
 
@@ -713,12 +717,13 @@ function press() {
   const doubleTap = now - lastTap < 800;
   lastTap = now;
   const label = startBtn.textContent;
-  if (label === "START") start();
-  else if (label === "RESUME") {
+  if (label === "RESUME") {
     if (pc) player.play().catch(showFallbackState);
     else resumeOutput();
   } else if (label === "FIX DELAY") repairOutput();
-  else if (!doubleTap) stop();
+  else if (doubleTap) return;   // START and STOP would undo each other
+  else if (label === "START") start();
+  else stop();
 }
 
 function stop() {

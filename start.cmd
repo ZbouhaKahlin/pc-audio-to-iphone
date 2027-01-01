@@ -7,20 +7,20 @@ echo   AirPods WiFi Audio Bridge
 echo ============================================
 echo.
 
-if exist ".venv\Scripts\python.exe" goto packages
+rem The Python versions all pinned packages exist for. No quotes around the whole:
+rem they would end before the "<", which then reads a file.
+set ISGOOD=-c "import sys; sys.exit(not (3, 10) <= sys.version_info < (3, 15))"
 
-rem Resolve a Python launcher for first-run venv creation. Prefer 3.12: the
-rem pinned versions are tested on 3.12, so a machine whose
-rem default "python" is newer (3.13/3.14) would fail to install. Order:
+rem Also not good: a .venv whose Python has been uninstalled since.
+if exist ".venv\Scripts\python.exe" ".venv\Scripts\python.exe" %ISGOOD% >nul 2>&1 && goto packages
+
+rem Find a Python for the first run. Prefer 3.12, which everything is tested on. Order:
 rem   py -3.12  ->  python (whatever is on PATH)  ->  py -3
-rem Anything before 3.10 is too old. Without Python, Windows has a "python" that
-rem only opens the Store; it fails this test too.
+rem Without Python, Windows has a "python" that only opens the Store. It fails the test.
 set "PYEXE="
-rem No quotes around the whole: they would end before the "<", which then reads a file.
-set ISNEW=-c "import sys; sys.exit(sys.version_info < (3, 10))"
 py -3.12 --version >nul 2>&1 && set "PYEXE=py -3.12"
-if not defined PYEXE ( python %ISNEW% >nul 2>&1 && set "PYEXE=python" )
-if not defined PYEXE ( py -3 %ISNEW% >nul 2>&1 && set "PYEXE=py -3" )
+if not defined PYEXE ( python %ISGOOD% >nul 2>&1 && set "PYEXE=python" )
+if not defined PYEXE ( py -3 %ISGOOD% >nul 2>&1 && set "PYEXE=py -3" )
 
 if not defined PYEXE call :get_python
 if not defined PYEXE (
@@ -33,7 +33,7 @@ if not defined PYEXE (
 )
 echo First run detected - setting up Python environment...
 echo.
-%PYEXE% -m venv .venv
+%PYEXE% -m venv --clear .venv
 if errorlevel 1 (
     echo.
     echo ERROR: could not create the virtual environment.
@@ -82,7 +82,7 @@ exit /b
 
 :get_python
 where winget >nul 2>&1 || exit /b
-echo This program needs Python, which is free. This PC has none, or one that is too old.
+echo This program needs Python, which is free. This PC has none, or not a fitting one.
 choice /c YN /m "Download and install Python 3.12 now, from python.org through Windows' own installer"
 if errorlevel 2 exit /b
 call winget install -e --id Python.Python.3.12 --scope user --accept-source-agreements --accept-package-agreements

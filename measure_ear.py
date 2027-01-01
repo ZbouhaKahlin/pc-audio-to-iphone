@@ -286,7 +286,10 @@ def compare(open_client, switch, level: float = 0.25) -> dict[str, list[list[flo
                   + (f", {phone['stuckMs']:.0f} ms stuck in Safari" if phone["stuckMs"] >= 10 else ""),
                   flush=True)
     finally:
-        switch("own")
+        try:
+            switch("own")
+        except SystemExit:  # whatever went wrong before this is what matters
+            print("The phone could not be set back. Load its page again.")
     return found
 
 
